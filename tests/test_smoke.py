@@ -1,0 +1,251 @@
+# -*- coding: utf-8 -*-
+"""Offline unit tests for KunResearch v3 (no live API or secret required)."""
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta
+from pathlib import Path
+from unittest.mock import MagicMock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import config
+from alert_engine import AlertEngine
+from dingtalk_bot import split_markdown
+from main import acquire_single_instance_mutex
+from scheduler import is_github_report_due
+from sources import github_hot, news, papers, resets
+from state_store import StateStore, make_fingerprint
+
+
+class TestKunResearchSmoke(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_path = Path(self.tmp.name) / "state.json"
+        self.state = StateStore(self.state_path)
+        self.sent_msgs: list[str] = []
+        self.llm = MagicMock()
+        self.engine = AlertEngine(
+            state=self.state,
+            llm=self.llm,
+            sender=lambda msg: (self.sent_msgs.append(msg) or True),
+        )
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_github_queries_compliant(self) -> None:
+        for q in config.GITHUB_HOT_QUERIES_NEW:
+            full = f"({q}) created:>=2026-12-20"
+            ok, reason = github_hot.validate_github_query(full)
+            self.assertTrue(ok, f"Bad new query: {full} -> {reason}")
+        for q in config.GITHUB_HOT_QUERIES_ACTIVE_OLD:
+            full = f"({q}) pushed:>=2026-12-09 created:<2026-11-23"
+            ok, reason = github_hot.validate_github_query(full)
+            self.assertTrue(ok, f"Bad active-old query: {full} -> {reason}")
+        # Reject non-compliant queries
+        bad_ops = "a OR b OR c OR d OR e OR f OR g"
+        self.assertFalse(github_hot.validate_github_query(bad_ops)[0])
+        self.assertFalse(github_hot.validate_github_query("x" * 260)[0])
+
+    def test_reset_baseline_no_spam_and_p0_bypasses_p1_cap(self) -> None:
+        # Fill P1 daily cap to 8/8
+        for _ in range(config.MAX_DAILY_P1_ALERTS):
+            self.state.record_p1_push(1, now_ts=1000.0)
+
+        payload_1 = {
+            "backend": "mcp",
+            "items": [
+                {
+                    "id": "1001",
+                    "fp": make_fingerprint("reset:codex:1001"),
+                    "product": "Codex",
+                    "title": "Back to 100%",
+                    "summary": "Reset done",
+                    "url": "https://x.com/thsottiaux/status/1001",
+                    "published_at": "2026-12-19T22:21:11Z",
+                    "source_name": "codex-resets.com/mcp",
+                    "source_tier": "tracked_official",
+                    "raw_type": "regular",
+                }
+            ],
+        }
+        # First run ONLY establishes baseline
+        res0 = self.engine.check_resets(payload=payload_1)
+        self.assertEqual(res0, [])
+        self.assertEqual(len(self.sent_msgs), 0)
+        self.assertTrue(self.state.is_baseline_initialized("resets_initialized"))
+
+        # Completed-only reset MUST be suppressed; ONLY upcoming previews (scheduled / watch / "tomorrow we reset") trigger P0!
+        self.llm.judge_reset_event.side_effect = [
+            {"is_upcoming_reset": True, "product": "Codex", "source_type": "官方计划/预告", "eta": "2026-12-24 10:00", "summary": "Codex 明天将重置", "confidence": 0.99},
+            {"is_upcoming_reset": True, "product": "Gemini", "source_type": "社区/聚合线索", "eta": "", "summary": "Gemini CLI 即将重置", "confidence": 0.88},
+            {"is_upcoming_reset": True, "product": "Claude", "source_type": "社区/聚合线索", "eta": "", "summary": "Claude Code 计划重置", "confidence": 0.9},
+        ]
+        payload_2 = {
+            "backend": "mcp",
+            "items": payload_1["items"] + [
+                # Completed-only reset -> NO upcoming hint -> MUST NOT alert or call LLM!
+                {"id": "done1", "fp": make_fingerprint("reset:codex:done1"), "product": "Codex", "title": "Reset landed", "summary": "Back to 100%. Enjoy!", "url": "https://x.com/t/done1", "source_name": "mcp", "source_tier": "tracked_official", "raw_type": "regular"},
+                # Upcoming previews -> MUST trigger P0 even when P1 cap is full!
+                {"id": "sched1", "fp": make_fingerprint("reset:codex:sched1"), "product": "Codex", "title": "Scheduled reset tomorrow", "summary": "Tomorrow, we reset again", "url": "https://x.com/t/sched1", "source_name": "mcp", "source_tier": "tracked_official", "raw_type": "scheduled", "is_upcoming_hint": True},
+                {"id": "g1", "fp": make_fingerprint("reset:gemini:g1"), "product": "Gemini", "title": "Gemini quota will reset tomorrow", "summary": "upcoming reset", "url": "https://example.com/g1", "source_name": "RSS", "source_tier": "community_rss", "raw_type": "rss"},
+                {"id": "c1", "fp": make_fingerprint("reset:claude:c1"), "product": "Claude", "title": "Claude Code scheduled usage limit reset soon", "summary": "upcoming", "url": "https://example.com/c1", "source_name": "RSS", "source_tier": "community_rss", "raw_type": "rss"},
+            ],
+        }
+        res1 = self.engine.check_resets(payload=payload_2)
+        self.assertEqual(len(res1), 3)
+        self.assertEqual(len(self.sent_msgs), 3)
+        self.assertIn("P0 额度重置预告", self.sent_msgs[0])
+        self.assertIn("Gemini", self.sent_msgs[1])
+        self.assertIn("Claude", self.sent_msgs[2])
+        self.assertTrue(all("done1" not in m for m in self.sent_msgs))
+
+    def test_p1_merge_cooldown_daily_cap_and_dedup(self) -> None:
+        now = datetime.now(config.TZ_CN)
+        t0 = now.timestamp()
+
+        # Batch of 2 P1 hits merges into 1 message
+        self.llm.score_news_item.return_value = {"score": 9.1, "why_now": "重大发布", "bullets": ["亮点A", "亮点B"]}
+        candidates = [
+            {"fp": make_fingerprint("n1"), "title": "OpenAI launches GPT-Next open-source weights", "summary": "SOTA release", "source": "OpenAI", "url": "https://example.com/n1"},
+            {"fp": make_fingerprint("n2"), "title": "DeepSeek announces new API pricing breakthrough", "summary": "release weights", "source": "TechCrunch", "url": "https://example.com/n2"},
+        ]
+        r1 = self.engine.check_ai_news_alerts(candidates=candidates)
+        self.assertTrue(r1["sent"])
+        self.assertEqual(r1["count"], 2)
+        self.assertEqual(len(self.sent_msgs), 1)
+        # Marked alerted -> Track B daily digest will skip / footnote these!
+        self.assertTrue(self.state.is_alerted(candidates[0]["fp"]))
+        self.assertTrue(self.state.is_alerted(candidates[1]["fp"]))
+        last_ts = float(self.state.get_counters(now)["last_p1_ts"])
+
+        # Cooldown check (< 15 min)
+        gh_alert = [{"fp": make_fingerprint("gh1"), "kind": "github", "badge": "GitHub 爆发飙升", "title": "org/mano-retarget", "score": 8.7, "reason": "飙升", "summary": "demo", "url": "https://github.com/org/mano-retarget"}]
+        r2 = self.engine.emit_p1_batch(gh_alert, now_ts=last_ts + 60, now=now)
+        self.assertFalse(r2["sent"])
+        self.assertEqual(r2["reason"], "cooldown_deferred")
+
+        # After cooldown expires, flush sends it
+        r3 = self.engine.flush_deferred_p1(now_ts=last_ts + config.P1_MIN_INTERVAL_SECONDS + 10, now=now)
+        self.assertTrue(r3["sent"])
+        self.assertEqual(r3["count"], 1)
+
+        # Daily cap check (already 3 sent, push 6 more -> only 5 sent to hit 8)
+        extra = [
+            {"fp": make_fingerprint(f"p{i}"), "kind": "paper", "badge": "S 级高契合论文", "title": f"Paper {i}", "score": 9.3, "reason": "S级", "summary": "s", "url": f"https://arxiv.org/abs/2612.0000{i}"}
+            for i in range(6)
+        ]
+        r4 = self.engine.emit_p1_batch(extra, now_ts=last_ts + 2 * config.P1_MIN_INTERVAL_SECONDS + 20, now=now)
+        self.assertTrue(r4["sent"])
+        self.assertEqual(r4["count"], 5)
+        self.assertEqual(self.state.get_counters(now)["p1_alerts"], config.MAX_DAILY_P1_ALERTS)
+
+        # Next attempt blocked by daily cap
+        r5 = self.engine.emit_p1_batch([{"fp": make_fingerprint("over"), "kind": "news", "badge": "x", "title": "Over", "score": 9.5, "reason": "x", "summary": "x", "url": "https://example.com/over"}], now_ts=last_ts + 99999, now=now)
+        self.assertFalse(r5["sent"])
+        self.assertEqual(r5["reason"], "daily_cap")
+
+    def test_persisted_toggles_and_3day_github_cycle(self) -> None:
+        self.state.set_toggle("alerts_paused", True)
+        self.state.set_toggle("quiet_hours_enabled", True)
+        self.state.set_last_run_date("last_github_report_date", "2026-12-21")
+
+        # Reload fresh StateStore instance (simulates process restart)
+        reloaded = StateStore(self.state_path)
+        self.assertTrue(reloaded.get_toggle("alerts_paused"))
+        self.assertTrue(reloaded.get_toggle("quiet_hours_enabled"))
+        self.assertFalse(is_github_report_due(reloaded.get_last_run_date("last_github_report_date"), "2026-12-23", 3))
+        self.assertTrue(is_github_report_due(reloaded.get_last_run_date("last_github_report_date"), "2026-12-24", 3))
+
+    def test_split_markdown_chunks(self) -> None:
+        long_text = "\n\n".join(f"Paragraph {i}: " + ("内容" * 400) for i in range(10))
+        chunks = split_markdown(long_text, max_chars=3800)
+        self.assertGreater(len(chunks), 1)
+        for ch in chunks:
+            self.assertLessEqual(len(ch), 3800)
+
+    def test_state_ttl_pruning(self) -> None:
+        now_ts = 1_800_000_000.0
+        old_ts = now_ts - (config.SEEN_TTL_DAYS + 2) * 86400
+        self.state.mark_seen("old_fp", "news", "old", alerted=False, now_ts=old_ts)
+        self.state.mark_seen("new_fp", "news", "new", alerted=False, now_ts=now_ts)
+        self.state.update_repo_snapshot("r_old", 10, now_ts=now_ts - (config.REPO_SNAPSHOT_TTL_DAYS + 2) * 86400)
+        self.state.update_repo_snapshot("r_new", 99, now_ts=now_ts)
+        removed = self.state.prune(now_ts=now_ts)
+        self.assertGreaterEqual(removed, 2)
+        self.assertFalse(self.state.is_seen("old_fp"))
+        self.assertTrue(self.state.is_seen("new_fp"))
+        self.assertIsNone(self.state.get_repo_snapshot("r_old"))
+        self.assertEqual(self.state.get_repo_snapshot("r_new")[0], 99)
+
+    def test_single_instance_mutex(self) -> None:
+        name = f"Local\\KunResearch_TestMutex_{os.getpid()}"
+        h1, exists1 = acquire_single_instance_mutex(name)
+        self.assertIsNotNone(h1)
+        self.assertFalse(exists1)
+        h2, exists2 = acquire_single_instance_mutex(name)
+        self.assertIsNone(h2)
+        self.assertTrue(exists2)
+        import ctypes
+        ctypes.windll.kernel32.CloseHandle(h1)
+
+    def test_no_log_or_pdf_in_project_dir(self) -> None:
+        root = config.BASE_DIR
+        bad_files = list(root.glob("*.log")) + list(root.glob("*.pdf"))
+        self.assertEqual(bad_files, [])
+
+    def test_group_chat_long_reply_stays_in_group_and_auth(self) -> None:
+        import asyncio
+        from unittest.mock import patch
+        from dingtalk_bot import KunResearchChatbotHandler
+
+        router = MagicMock()
+        long_reply = "\n\n".join(f"Section {i}: " + ("字" * 500) for i in range(10))
+        router.handle_message.return_value = long_reply
+        sender = MagicMock()
+        handler = KunResearchChatbotHandler(router, allowed_user_id="USER_OK", sender=sender)
+
+        posted = []
+
+        def fake_post(url, json=None, timeout=15):
+            posted.append((url, json))
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.json.return_value = {"errcode": 0}
+            return resp
+
+        cb_ok = MagicMock()
+        cb_ok.data = {
+            "conversationType": "2",
+            "senderStaffId": "USER_OK",
+            "sessionWebhook": "https://oapi.dingtalk.com/robot/sendBySession?session=abc",
+            "msgtype": "text",
+            "text": {"content": "深度精读"},
+        }
+        cb_bad = MagicMock()
+        cb_bad.data = {
+            "conversationType": "2",
+            "senderStaffId": "STRANGER",
+            "sessionWebhook": "https://oapi.dingtalk.com/robot/sendBySession?session=abc",
+            "msgtype": "text",
+            "text": {"content": "hi"},
+        }
+        with patch("dingtalk_bot.direct_session.post", side_effect=fake_post):
+            status_bad, reason_bad = asyncio.run(handler.process(cb_bad))
+            self.assertEqual(reason_bad, "ignored")
+            self.assertEqual(len(posted), 0)
+
+            status_ok, reason_ok = asyncio.run(handler.process(cb_ok))
+            self.assertEqual(reason_ok, "OK")
+            self.assertGreater(len(posted), 1)
+            self.assertEqual(posted[0][1].get("at"), {"atUserIds": ["USER_OK"]})
+            self.assertNotIn("at", posted[1][1])
+            sender.send_markdown.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

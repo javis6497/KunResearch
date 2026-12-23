@@ -1,0 +1,6 @@
+requests[socks]>=2.31.0
+dingtalk-stream>=0.24.0
+keyring>=25.0.0
+pypdf>=5.0.0
+feedparser>=6.0.0
+beautifulsoup4>=4.12.0

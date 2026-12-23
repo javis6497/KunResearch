@@ -1,0 +1,29 @@
+# Local virtual environment
+venv/
+.venv/
+
+# Secrets & local runtime state (NEVER commit!)
+.secrets.dpapi
+.secrets.dpapi.tmp
+.env
+state.json
+state.json.tmp
+
+# Personal research profile & custom keywords (copy from profile.example.json)
+profile.json
+
+# Python cache & artifacts
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+
+# Strict no-log / no-PDF artifacts
+*.log
+*.pdf
+
+# OS / editor clutter
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

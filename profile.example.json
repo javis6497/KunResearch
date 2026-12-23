@@ -1,0 +1,132 @@
+{
+  "assistant_name": "KunResearch",
+  "proxy_url": "http://127.0.0.1:7897",
+  "proxy_fallback_url": "socks5h://127.0.0.1:7897",
+  "use_proxy": true,
+  "models": {
+    "fast": "gpt-4o-mini",
+    "standard": "gpt-4o",
+    "pro": "gpt-4o"
+  },
+  "news_section_2_title": "垂直领域重点进展",
+  "research": {
+    "summary": "大语言模型、多模态理解、AI Agent 与高效推理（请在本地 profile.json 中替换为你自己的课题方向）",
+    "baselines": [
+      "相关领域经典基线 A",
+      "近期代表性开源工作 B"
+    ],
+    "takeaway_points": [
+      "问题建模与数据构建思路有哪些可迁移之处",
+      "核心模块/损失函数是否适合接入当前实验流水线",
+      "开源代码、算力成本与复现风险评估"
+    ],
+    "pro_trigger_keywords": [
+      "深度分析",
+      "深度精读",
+      "审稿",
+      "公式推导",
+      "详细对比",
+      "用 pro",
+      "用pro"
+    ]
+  },
+  "keywords": {
+    "s_tier": [
+      "llm agent",
+      "tool use",
+      "reasoning",
+      "multimodal",
+      "long context",
+      "speculative decoding",
+      "post-training",
+      "rlvr",
+      "eval benchmark"
+    ],
+    "a_tier": [
+      "transformer",
+      "rag",
+      "retrieval",
+      "alignment",
+      "fine-tuning",
+      "quantization",
+      "distillation",
+      "open weights",
+      "vision language"
+    ],
+    "ai_brands": [
+      "openai",
+      "gpt-",
+      "codex",
+      "gemini",
+      "claude",
+      "anthropic",
+      "deepseek",
+      "kimi",
+      "moonshot",
+      "minimax",
+      "qwen",
+      "llama",
+      "mistral"
+    ],
+    "ai_burst": [
+      "release",
+      "released",
+      "announce",
+      "announced",
+      "launch",
+      "launched",
+      "open-source",
+      "open source",
+      "weights",
+      "sota",
+      "benchmark",
+      "pricing",
+      "api",
+      "reasoning",
+      "agent",
+      "breakthrough",
+      "发布",
+      "开源",
+      "上线",
+      "重磅",
+      "定价",
+      "模型",
+      "突破"
+    ],
+    "github_topic": [
+      "agent",
+      "llm",
+      "rag",
+      "mcp",
+      "inference",
+      "multimodal",
+      "benchmark",
+      "eval"
+    ]
+  },
+  "queries": {
+    "reset_rss": [
+      "\"codex\" (reset OR quota OR limit) when:1d",
+      "(\"Gemini CLI\" OR \"Gemini\") (quota OR reset OR limit) when:1d",
+      "(\"Claude\" OR \"Claude Code\") (\"usage limit\" OR reset OR quota) when:1d",
+      "\"codex-resets\" when:2d"
+    ],
+    "news_rss": [
+      "OpenAI OR Gemini OR Anthropic OR Claude when:1d",
+      "DeepSeek OR Kimi OR MiniMax OR Qwen when:1d",
+      "(\"AI agent\" OR \"open weights\" OR \"multimodal\") when:2d"
+    ],
+    "arxiv": [
+      "(all:\"LLM agent\" OR all:\"tool use\" OR all:\"reasoning\")",
+      "(all:\"multimodal\" OR all:\"vision-language\" OR all:\"RAG\")"
+    ],
+    "github_hot_new": [
+      "ai OR llm OR agent",
+      "mcp OR rag OR multimodal"
+    ],
+    "github_hot_active_old": [
+      "agent OR inference OR eval",
+      "multimodal OR \"tool use\""
+    ]
+  }
+}
