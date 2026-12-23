@@ -228,13 +228,23 @@ class TestKunResearchSmoke(unittest.TestCase):
         }
         cb_bad = MagicMock()
         cb_bad.data = {
-            "conversationType": "2",
+            "conversationType": "1",  # DM from stranger MUST be ignored
             "senderStaffId": "STRANGER",
             "sessionWebhook": "https://oapi.dingtalk.com/robot/sendBySession?session=abc",
             "msgtype": "text",
             "text": {"content": "hi"},
         }
-        with patch("dingtalk_bot.direct_session.post", side_effect=fake_post):
+        cb_guest_group = MagicMock()
+        cb_guest_group.data = {
+            "conversationType": "2",
+            "openConversationId": "cid_group_1",
+            "senderStaffId": "GUEST_1",
+            "sessionWebhook": "https://oapi.dingtalk.com/robot/sendBySession?session=abc",
+            "msgtype": "text",
+            "text": {"content": "你好"},
+        }
+        with patch("dingtalk_bot.direct_session.post", side_effect=fake_post), \
+             patch.object(config, "GROUP_CHAT_ALLOW_GUESTS", True):
             status_bad, reason_bad = asyncio.run(handler.process(cb_bad))
             self.assertEqual(reason_bad, "ignored")
             self.assertEqual(len(posted), 0)
@@ -245,6 +255,49 @@ class TestKunResearchSmoke(unittest.TestCase):
             self.assertEqual(posted[0][1].get("at"), {"atUserIds": ["USER_OK"]})
             self.assertNotIn("at", posted[1][1])
             sender.send_markdown.assert_not_called()
+
+            # Group guest allowed when enabled, passed is_admin=False and isolated session key
+            prev_len = len(posted)
+            status_g, reason_g = asyncio.run(handler.process(cb_guest_group))
+            self.assertEqual(reason_g, "OK")
+            self.assertGreater(len(posted), prev_len)
+            args, _ = router.handle_message.call_args
+            self.assertFalse(args[1])  # is_admin == False
+            self.assertIn("GUEST_1", args[2])  # isolated session_key
+
+    def test_guest_permission_restrictions_and_session_isolation(self) -> None:
+        from dingtalk_bot import ConversationRouter
+
+        llm = MagicMock()
+        llm.classify_intent.return_value = {"action": "chat", "query": "", "use_pro": True}
+        llm.free_chat.return_value = ("hi", config.STANDARD_MODEL)
+        router = ConversationRouter(
+            state=self.state,
+            llm=llm,
+            sender=MagicMock(),
+            memory_cache={},
+            report_runners={"ai": lambda m: "ai", "papers": lambda m: "p", "github": lambda m: "g"},
+            poll_timestamps_fn=lambda: {},
+        )
+        # Guest blocked from toggles and status
+        r_toggle = router.handle_message("暂停即时速报", is_admin=False, session_key="group:c1:g1")
+        self.assertIn("管理员", r_toggle)
+        self.assertFalse(self.state.get_toggle("alerts_paused"))
+
+        r_status = router.handle_message("状态", is_admin=False, session_key="group:c1:g1")
+        self.assertNotIn("state.json", r_status)
+
+        # Guest chat uses guest_chat bucket and cannot auto-upgrade to PRO when GROUP_GUEST_ALLOW_PRO=False
+        router.handle_message("详细对比一下", is_admin=False, session_key="group:c1:g1")
+        _, kwargs = llm.free_chat.call_args
+        self.assertEqual(kwargs["bucket"], "guest_chat")
+        self.assertFalse(kwargs["use_pro"])
+
+        # Clearing guest history does not clear admin DM history
+        router._add_turn("dm", "owner q", "owner a")
+        router.clear_history("group:c1:g1")
+        self.assertEqual(len(router._get_history("dm")), 2)
+        self.assertEqual(len(router._get_history("group:c1:g1")), 0)
 
 
 if __name__ == "__main__":

@@ -165,21 +165,31 @@ class ConversationRouter:
         self.memory_cache = memory_cache
         self.report_runners = report_runners
         self.poll_timestamps_fn = poll_timestamps_fn
-        self._history: List[Dict[str, str]] = []
+        self._histories: Dict[str, List[Dict[str, str]]] = {}
         self._lock = threading.Lock()
 
-    def _add_turn(self, user_text: str, assistant_text: str) -> None:
+    def _add_turn(self, session_key: str, user_text: str, assistant_text: str) -> None:
         with self._lock:
-            self._history.append({"role": "user", "content": user_text})
-            self._history.append({"role": "assistant", "content": assistant_text[:2400]})
+            hist = self._histories.pop(session_key, [])
+            hist.append({"role": "user", "content": user_text})
+            hist.append({"role": "assistant", "content": assistant_text[:2400]})
             max_items = config.CHAT_MAX_TURNS * 2
-            if len(self._history) > max_items:
-                self._history = self._history[-max_items:]
+            if len(hist) > max_items:
+                hist = hist[-max_items:]
+            self._histories[session_key] = hist
+            # Keep memory bounded even across many group members
+            while len(self._histories) > 30:
+                oldest = next(iter(self._histories))
+                self._histories.pop(oldest, None)
 
-    def clear_history(self) -> str:
+    def _get_history(self, session_key: str) -> List[Dict[str, str]]:
         with self._lock:
-            self._history.clear()
-        return "已清空内存对话上下文（不会落盘任何历史记录）。"
+            return list(self._histories.get(session_key, []))
+
+    def clear_history(self, session_key: str = "dm") -> str:
+        with self._lock:
+            self._histories.pop(session_key, None)
+        return "已清空你的内存对话上下文（不会落盘任何历史记录）。"
 
     def _build_status_report(self) -> str:
         st = self.state.summary_stats()
@@ -196,8 +206,8 @@ class ConversationRouter:
             f"- **凭证存储**：{get_active_store_label()}",
             f"- **网络探测**：代理 `{net.get('proxy_port')}` | OpenAI `{net.get('proxy_openai', '跳过')}` | 钉钉 `{net.get('dingtalk_direct')}`",
             f"- **配置档案**：`{config.ACTIVE_PROFILE_NAME}` | **模型（三层路由）**：FAST `{config.FAST_MODEL}` | STD `{config.STANDARD_MODEL}` | PRO `{config.PRO_MODEL}`",
-            f"- **今日额度**：日报FAST `{c['report_fast']}/{config.REPORT_FAST_LIMIT}` | 速报FAST `{c['alert_fast']}/{config.ALERT_FAST_LIMIT}` | 对话FAST `{c['chat_fast']}/{config.CHAT_FAST_LIMIT}` | Reset `{c['reset_llm']}/{config.RESET_LLM_DAILY_LIMIT}` | PRO `{c['pro']}/{config.DAILY_PRO_LIMIT}`",
-            f"- **P1 即时速报**：今日 `{c['p1_alerts']}/{config.MAX_DAILY_P1_ALERTS}` 条",
+            f"- **今日额度**：日报FAST `{c['report_fast']}/{config.REPORT_FAST_LIMIT}` | 速报FAST `{c['alert_fast']}/{config.ALERT_FAST_LIMIT}` | 对话FAST `{c['chat_fast']}/{config.CHAT_FAST_LIMIT}` | 群访客 `{c.get('guest_chat', 0)}/{config.GROUP_GUEST_DAILY_LIMIT}` | Reset `{c['reset_llm']}/{config.RESET_LLM_DAILY_LIMIT}` | PRO `{c['pro']}/{config.DAILY_PRO_LIMIT}`",
+            f"- **P1 即时速报**：今日 `{c['p1_alerts']}/{config.MAX_DAILY_P1_ALERTS}` 条 | **群聊访客**：`{'开放' if config.GROUP_CHAT_ALLOW_GUESTS else '仅本人'}`（访客PRO=`{config.GROUP_GUEST_ALLOW_PRO}`）",
             f"- **开关状态（跨重启记住）**：即时速报=`{'暂停' if toggles['alerts_paused'] else '开启'}` | Reset监控=`{'暂停' if toggles['reset_paused'] else '开启'}` | 定时推送=`{'暂停' if toggles['schedule_paused'] else '开启'}` | 免打扰=`{'开启' if toggles['quiet_hours_enabled'] else '关闭'}`",
             f"- **常规汇报最近完成**：AI `{sched['ai'] or '无'}` | 论文 `{sched['paper'] or '无'}` | GitHub(3天) `{sched['github'] or '无'}`",
             f"- **各路最近轮询**：" + " | ".join(f"{k}`{v}`" for k, v in polls.items()),
@@ -206,92 +216,137 @@ class ConversationRouter:
             ev_block,
         ])
 
-    def _rule_match(self, text: str) -> Optional[str]:
+    def _rule_match(self, text: str, is_admin: bool = True, session_key: str = "dm") -> Optional[str]:
         t = text.strip()
         low = t.lower()
+        bucket = "chat" if is_admin else "guest_chat"
+        allow_pro = True if is_admin else config.GROUP_GUEST_ALLOW_PRO
 
         if t in ("清空对话", "重置对话", "/clear"):
-            return self.clear_history()
+            return self.clear_history(session_key)
 
-        # Persisted control toggles
-        if "暂停即时速报" in t or "暂停快报" in t:
-            self.state.set_toggle("alerts_paused", True)
-            return "已暂停 P1 即时速报（已写入 `state.json`，重启后保持）。"
-        if "恢复即时速报" in t or "开启即时速报" in t or "恢复快报" in t:
-            self.state.set_toggle("alerts_paused", False)
-            return "已恢复 P1 即时速报（已写入 `state.json`，重启后保持）。"
-        if "暂停reset" in low or "暂停 reset" in low or "暂停重置监控" in t:
-            self.state.set_toggle("reset_paused", True)
-            return "已暂停 P0 Reset 监控（重启后保持）。"
-        if "恢复reset" in low or "恢复 reset" in low or "开启reset" in low or "恢复重置监控" in t:
-            self.state.set_toggle("reset_paused", False)
-            return "已恢复 P0 Reset 监控（重启后保持）。"
-        if "暂停定时推送" in t or "暂停定时" in t:
-            self.state.set_toggle("schedule_paused", True)
-            return "已暂停轨道 B 定时推送（重启后保持）。"
-        if "恢复定时推送" in t or "开启定时推送" in t or "恢复定时" in t:
-            self.state.set_toggle("schedule_paused", False)
-            return "已恢复轨道 B 定时推送（重启后保持）。"
-        if "开启免打扰" in t:
-            self.state.set_toggle("quiet_hours_enabled", True)
-            return f"已开启免打扰时段 `{config.QUIET_HOURS[0]}–{config.QUIET_HOURS[1]}`（重启后保持；P0 穿透={config.QUIET_HOURS_ALLOW_P0}）。"
-        if "关闭免打扰" in t:
-            self.state.set_toggle("quiet_hours_enabled", False)
-            return "已关闭免打扰时段（重启后保持）。"
+        # Persisted control toggles (admin only)
+        admin_only_reply = "该指令仅限机器人管理员使用；你可以直接提问、搜 GitHub/arXiv 或贴链接让我分析。"
+        if any(k in t for k in ("暂停即时速报", "暂停快报", "恢复即时速报", "开启即时速报", "恢复快报", "暂停重置监控", "恢复重置监控", "暂停定时", "恢复定时", "开启定时", "开启免打扰", "关闭免打扰")) or any(k in low for k in ("暂停reset", "暂停 reset", "恢复reset", "恢复 reset", "开启reset")):
+            if not is_admin:
+                return admin_only_reply
+            if "暂停即时速报" in t or "暂停快报" in t:
+                self.state.set_toggle("alerts_paused", True)
+                return "已暂停 P1 即时速报（已写入 `state.json`，重启后保持）。"
+            if "恢复即时速报" in t or "开启即时速报" in t or "恢复快报" in t:
+                self.state.set_toggle("alerts_paused", False)
+                return "已恢复 P1 即时速报（已写入 `state.json`，重启后保持）。"
+            if "暂停reset" in low or "暂停 reset" in low or "暂停重置监控" in t:
+                self.state.set_toggle("reset_paused", True)
+                return "已暂停 P0 Reset 监控（重启后保持）。"
+            if "恢复reset" in low or "恢复 reset" in low or "开启reset" in low or "恢复重置监控" in t:
+                self.state.set_toggle("reset_paused", False)
+                return "已恢复 P0 Reset 监控（重启后保持）。"
+            if "暂停定时推送" in t or "暂停定时" in t:
+                self.state.set_toggle("schedule_paused", True)
+                return "已暂停轨道 B 定时推送（重启后保持）。"
+            if "恢复定时推送" in t or "开启定时推送" in t or "恢复定时" in t:
+                self.state.set_toggle("schedule_paused", False)
+                return "已恢复轨道 B 定时推送（重启后保持）。"
+            if "开启免打扰" in t:
+                self.state.set_toggle("quiet_hours_enabled", True)
+                return f"已开启免打扰时段 `{config.QUIET_HOURS[0]}–{config.QUIET_HOURS[1]}`（重启后保持；P0 穿透={config.QUIET_HOURS_ALLOW_P0}）。"
+            if "关闭免打扰" in t:
+                self.state.set_toggle("quiet_hours_enabled", False)
+                return "已关闭免打扰时段（重启后保持）。"
 
-        # Status
+        # Status (admin only — avoids exposing local proxy/paths/quotas)
         if any(k in t for k in ("状态", "在线吗", "代理通不通", "监控正常吗")) and len(t) <= 18:
+            if not is_admin:
+                return "在线呢！直接 `@KunResearch` 提问、让我联网搜资料/GitHub/arXiv，或发论文链接给我分析就行。"
             return self._build_status_report()
+
+        # Quick zero-LLM Beijing time check
+        if any(k in t for k in ("现在几点", "现在什么时间", "当前时间", "今天几号", "今天星期几", "今天周几")) and len(t) <= 18:
+            dt = datetime.now(config.TZ_CN)
+            wd = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")[dt.weekday()]
+            return f"现在是北京时间 **{dt.strftime('%Y-%m-%d %H:%M:%S')}**（{wd}）。"
 
         # Direct arXiv link / ID analysis (in-memory full text!)
         aid = papers.extract_arxiv_id(t)
         if aid and ("arxiv" in low or any(k in t for k in ("分析", "精读", "看看", "解读", "总结", "对比", "论文"))):
-            return self._handle_arxiv_fulltext(aid, t)
+            return self._handle_arxiv_fulltext(aid, t, session_key=session_key, bucket=bucket, allow_pro=allow_pro)
 
         # Direct GitHub repo URL analysis (in-memory README!)
         repo_full = github_hot.extract_repo_full_name(t)
         if repo_full and len(t) < 260:
-            return self._handle_github_repo_url(repo_full, t)
+            return self._handle_github_repo_url(repo_full, t, session_key=session_key, bucket=bucket, allow_pro=allow_pro)
 
         # Preset triggers (short clear commands; never mark scheduled task complete)
         if any(k in low for k in ("reset", "重置")) and any(k in t for k in ("查", "有没", "最新", "现在", "状态")):
             payload = resets.fetch_all_reset_candidates()
             return resets.format_reset_status_snapshot(payload)
         if ("最新" in t or "跑一下" in t or "总结" in t) and ("ai 资讯" in low or "ai资讯" in low or "资讯" in t) and len(t) <= 20:
+            if not is_admin:
+                return admin_only_reply
             return self.report_runners["ai"](False)
         if ("跑一下" in t or "看看" in t or "总结" in t) and "论文" in t and len(t) <= 16:
+            if not is_admin:
+                return admin_only_reply
             return self.report_runners["papers"](False)
         if ("最近" in t or "看看" in t or "跑一下" in t) and "github" in low and "热点" in t and len(t) <= 22:
+            if not is_admin:
+                return admin_only_reply
             return self.report_runners["github"](False)
 
         # Explicit deep read of cached Nth paper
         idx = _cn_index_to_int(t)
         if idx is not None and any(k in t for k in ("精读", "深度", "详细")):
-            return self._handle_deep_read_index(idx, t)
+            return self._handle_deep_read_index(idx, t, session_key=session_key, bucket=bucket, allow_pro=allow_pro)
 
         return None
 
-    def _handle_arxiv_fulltext(self, arxiv_id: str, user_text: str) -> str:
+    def _handle_arxiv_fulltext(
+        self,
+        arxiv_id: str,
+        user_text: str,
+        session_key: str = "dm",
+        bucket: str = "chat",
+        allow_pro: bool = True,
+    ) -> str:
         meta, full_text, mode = papers.fetch_arxiv_fulltext(arxiv_id)
         if not meta and not full_text:
-            return f"未能拉取 arXiv `{arxiv_id}` 的信息（请确认 ID 或 7897 代理连通性）。"
+            return f"未能拉取 arXiv `{arxiv_id}` 的信息（请确认 ID 或网络连通性）。"
         title = meta["title"] if meta else arxiv_id
         url = meta["url"] if meta else f"https://arxiv.org/abs/{arxiv_id}"
-        reply = self.llm.deep_analyze_paper(title, url, full_text, mode, user_question=user_text)
+        reply = self.llm.deep_analyze_paper(
+            title, url, full_text, mode, user_question=user_text, bucket=bucket, allow_pro=allow_pro
+        )
         self.memory_cache["last_analyzed"] = {"title": title, "url": url, "summary": reply[:1500]}
-        self._add_turn(user_text, reply)
+        self._add_turn(session_key, user_text, reply)
         return reply
 
-    def _handle_github_repo_url(self, full_name: str, user_text: str) -> str:
+    def _handle_github_repo_url(
+        self,
+        full_name: str,
+        user_text: str,
+        session_key: str = "dm",
+        bucket: str = "chat",
+        allow_pro: bool = True,
+    ) -> str:
         meta, readme = github_hot.fetch_repo_readme(full_name)
         if not meta and not readme:
             return f"未能拉取 GitHub 仓库 `{full_name}`（可能为私有仓库或触发限流）。"
-        reply = self.llm.analyze_github_repo(meta, readme, user_question=user_text)
+        reply = self.llm.analyze_github_repo(
+            meta, readme, user_question=user_text, bucket=bucket, allow_pro=allow_pro
+        )
         self.memory_cache["last_analyzed"] = {"title": full_name, "url": f"https://github.com/{full_name}", "summary": reply[:1500]}
-        self._add_turn(user_text, reply)
+        self._add_turn(session_key, user_text, reply)
         return reply
 
-    def _handle_deep_read_index(self, idx: int, user_text: str) -> str:
+    def _handle_deep_read_index(
+        self,
+        idx: int,
+        user_text: str,
+        session_key: str = "dm",
+        bucket: str = "chat",
+        allow_pro: bool = True,
+    ) -> str:
         # Prefer last search results if user asked about search items, else daily papers
         cached_papers = self.memory_cache.get("last_papers") or []
         cached_search = self.memory_cache.get("last_search") or []
@@ -303,18 +358,21 @@ class ConversationRouter:
         elif cached_search and 1 <= idx <= len(cached_search):
             item = cached_search[idx - 1]
             if item.get("kind") == "github":
-                return self._handle_github_repo_url(item["full_name"], user_text)
-            return self._handle_free_chat(user_text, use_pro=True)
+                return self._handle_github_repo_url(
+                    item["full_name"], user_text, session_key=session_key, bucket=bucket, allow_pro=allow_pro
+                )
+            return self._handle_free_chat(user_text, use_pro=allow_pro, session_key=session_key, bucket=bucket, allow_pro=allow_pro)
         if not target:
-            return f"内存缓存中暂无第 {idx} 篇论文（若刚重启请先发「跑一下今天论文」或直接粘贴 arXiv 链接）。"
+            return f"内存缓存中暂无第 {idx} 篇论文（可以直接粘贴 arXiv 链接让我分析）。"
 
         aid = target.get("arxiv_id") or papers.extract_arxiv_id(target.get("url", ""))
         if aid:
-            return self._handle_arxiv_fulltext(aid, user_text)
+            return self._handle_arxiv_fulltext(aid, user_text, session_key=session_key, bucket=bucket, allow_pro=allow_pro)
         reply = self.llm.deep_analyze_paper(
-            target["title"], target["url"], target.get("summary", ""), "cached_summary", user_question=user_text
+            target["title"], target["url"], target.get("summary", ""), "cached_summary",
+            user_question=user_text, bucket=bucket, allow_pro=allow_pro,
         )
-        self._add_turn(user_text, reply)
+        self._add_turn(session_key, user_text, reply)
         return reply
 
     def _context_note(self) -> str:
@@ -338,34 +396,48 @@ class ConversationRouter:
             ))
         return "\n\n".join(parts)
 
-    def _handle_free_chat(self, user_text: str, use_pro: bool = False) -> str:
-        auto_pro = use_pro or any(k in user_text.lower() for k in config.PRO_TRIGGER_KEYWORDS)
-        with self._lock:
-            hist_copy = list(self._history)
-        reply, model_used = self.llm.free_chat(hist_copy, user_text, context_note=self._context_note(), use_pro=auto_pro)
-        self._add_turn(user_text, reply)
+    def _handle_free_chat(
+        self,
+        user_text: str,
+        use_pro: bool = False,
+        session_key: str = "dm",
+        bucket: str = "chat",
+        allow_pro: bool = True,
+    ) -> str:
+        auto_pro = allow_pro and (use_pro or any(k in user_text.lower() for k in config.PRO_TRIGGER_KEYWORDS))
+        hist_copy = self._get_history(session_key)
+        reply, model_used = self.llm.free_chat(
+            hist_copy, user_text, context_note=self._context_note(), use_pro=auto_pro, bucket=bucket
+        )
+        self._add_turn(session_key, user_text, reply)
         footer = f"\n\n---\n*model: `{model_used}`*" if auto_pro else ""
         return reply + footer
 
-    def handle_message(self, user_text: str) -> str:
+    def handle_message(self, user_text: str, is_admin: bool = True, session_key: str = "dm") -> str:
         text = (user_text or "").strip()
         if not text:
             return "暂仅支持文字消息，请直接输入问题或发送论文/GitHub 链接。"
+        bucket = "chat" if is_admin else "guest_chat"
+        allow_pro = True if is_admin else config.GROUP_GUEST_ALLOW_PRO
         try:
-            rule_reply = self._rule_match(text)
+            rule_reply = self._rule_match(text, is_admin=is_admin, session_key=session_key)
             if rule_reply is not None:
                 return rule_reply
 
             # LLM intent router for natural language queries & live searches
-            intent = self.llm.classify_intent(text)
+            intent = self.llm.classify_intent(text, bucket=bucket)
             action = intent["action"]
             q = intent.get("query") or text
-            EVENTS.info("router", f"intent={action} pro={intent.get('use_pro')}")
+            EVENTS.info("router", f"admin={is_admin} intent={action} pro={intent.get('use_pro')}")
 
             if action == "status":
+                if not is_admin:
+                    return "在线呢！直接 `@KunResearch` 提问、让我搜 GitHub/arXiv，或发论文链接给我分析就行。"
                 return self._build_status_report()
             if action == "trigger_reset":
                 return resets.format_reset_status_snapshot(resets.fetch_all_reset_candidates())
+            if action in ("trigger_news", "trigger_papers", "trigger_github") and not is_admin:
+                return "预设日报汇总仅限管理员触发；你可以直接让我帮你搜某个主题的新闻/论文/GitHub 项目。"
             if action == "trigger_news":
                 return self.report_runners["ai"](False)
             if action == "trigger_papers":
@@ -377,27 +449,43 @@ class ConversationRouter:
                     q, sort=intent.get("sort") or "stars", days=intent.get("days"), max_results=8
                 )
                 self.memory_cache["last_search"] = res
-                reply = self.llm.summarize_search_results("github", text, res)
-                self._add_turn(text, reply)
+                reply = self.llm.summarize_search_results("github", text, res, bucket=bucket)
+                self._add_turn(session_key, text, reply)
                 return reply
             if action == "search_arxiv":
                 res = papers.search_arxiv(q, max_results=6)
                 self.memory_cache["last_search"] = res
-                reply = self.llm.summarize_search_results("arxiv", text, res)
-                self._add_turn(text, reply)
+                reply = self.llm.summarize_search_results("arxiv", text, res, bucket=bucket)
+                self._add_turn(session_key, text, reply)
                 return reply
             if action == "search_news":
                 res = news.search_news(q, max_results=8)
                 self.memory_cache["last_search"] = res
-                reply = self.llm.summarize_search_results("news", text, res)
-                self._add_turn(text, reply)
+                reply = self.llm.summarize_search_results("news", text, res, bucket=bucket)
+                self._add_turn(session_key, text, reply)
+                return reply
+            if action == "web_search":
+                if not config.WEB_SEARCH_ENABLED:
+                    return self._handle_free_chat(
+                        text, use_pro=False, session_key=session_key, bucket=bucket, allow_pro=allow_pro
+                    )
+                reply = self.llm.web_search_answer(
+                    user_query=text, search_query=q, bucket=bucket, history=self._get_history(session_key)
+                )
+                self._add_turn(session_key, text, reply)
                 return reply
             if action == "deep_read" and isinstance(intent.get("index"), int):
-                return self._handle_deep_read_index(intent["index"], text)
+                return self._handle_deep_read_index(
+                    intent["index"], text, session_key=session_key, bucket=bucket, allow_pro=allow_pro
+                )
 
-            return self._handle_free_chat(text, use_pro=bool(intent.get("use_pro")))
+            return self._handle_free_chat(
+                text, use_pro=bool(intent.get("use_pro")), session_key=session_key, bucket=bucket, allow_pro=allow_pro
+            )
 
         except QuotaExceededError as qe:
+            if not is_admin:
+                return f"今日群聊访客体验额度已用完（{config.GROUP_GUEST_DAILY_LIMIT} 次/天），明天零点恢复。"
             return f"⚠️ 今日额度熔断：{qe}\n常规日报与 P0 重置告警不受此影响；可明日零点重置或在 `config.py` 调整上限。"
         except Exception as e:
             EVENTS.error("router", f"{type(e).__name__}: {e}")
@@ -447,10 +535,21 @@ class KunResearchChatbotHandler(ChatbotHandler):
     async def process(self, callback: dingtalk_stream.CallbackMessage):
         try:
             incoming = ChatbotMessage.from_dict(callback.data)
-            sender_id = getattr(incoming, "sender_staff_id", None) or getattr(incoming, "sender_id", None)
-            if not self.allowed_user_id or sender_id != self.allowed_user_id:
-                EVENTS.info("dingtalk", "Ignored msg from unauthorized sender")
-                return AckMessage.STATUS_OK, "ignored"
+            sender_id = getattr(incoming, "sender_staff_id", None) or getattr(incoming, "sender_id", None) or ""
+            is_group = str(getattr(incoming, "conversation_type", "1")) == "2"
+            conv_id = str(getattr(incoming, "conversation_id", None) or callback.data.get("openConversationId") or "")
+            is_admin = bool(self.allowed_user_id and sender_id == self.allowed_user_id)
+
+            if not is_admin:
+                if not is_group:
+                    EVENTS.info("dingtalk", "Ignored DM from unauthorized sender")
+                    return AckMessage.STATUS_OK, "ignored"
+                if not config.GROUP_CHAT_ALLOW_GUESTS:
+                    EVENTS.info("dingtalk", "Ignored group guest (allow_guests=False)")
+                    return AckMessage.STATUS_OK, "ignored"
+                if config.GROUP_ALLOWED_CONVERSATION_IDS and conv_id not in config.GROUP_ALLOWED_CONVERSATION_IDS:
+                    EVENTS.info("dingtalk", "Ignored group not in allowlist")
+                    return AckMessage.STATUS_OK, "ignored"
 
             # Null-safe extraction for non-text messages
             text_obj = getattr(incoming, "text", None)
@@ -459,14 +558,16 @@ class KunResearchChatbotHandler(ChatbotHandler):
                 await asyncio.to_thread(self._send_webhook_markdown, incoming, "当前仅支持文字/链接消息，请发文本提问。", "KunResearch")
                 return AckMessage.STATUS_OK, "non_text"
 
+            session_key = f"group:{conv_id or 'default'}:{sender_id or 'guest'}" if is_group else "dm"
             # Offload ALL network/scraping/LLM calls from asyncio event loop
-            reply = await asyncio.to_thread(self.router.handle_message, str(raw_text).strip())
-            is_group = str(getattr(incoming, "conversation_type", "1")) == "2"
+            reply = await asyncio.to_thread(
+                self.router.handle_message, str(raw_text).strip(), is_admin, session_key
+            )
 
             if is_group:
-                # Keep personal group replies (even long >1500 char deep reads) inside the group chat
                 ok = await asyncio.to_thread(self._send_webhook_markdown, incoming, reply, "KunResearch")
-                if not ok:
+                # Only fall back to admin DM when the sender IS the admin (never leak guest replies to DM)
+                if not ok and is_admin:
                     EVENTS.warn("dingtalk", "Group webhook failed; falling back to DM batchSend")
                     await asyncio.to_thread(self.sender.send_markdown, reply, "KunResearch 群回复回退")
             elif len(reply) > 1500:

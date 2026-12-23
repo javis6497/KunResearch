@@ -37,6 +37,8 @@ _MODELS = _PROFILE.get("models") or {}
 _RESEARCH = _PROFILE.get("research") or {}
 _KEYWORDS = _PROFILE.get("keywords") or {}
 _QUERIES = _PROFILE.get("queries") or {}
+_GROUP = _PROFILE.get("group_chat") or {}
+_WEB_SEARCH = _PROFILE.get("web_search") or {}
 
 ACTIVE_PROFILE_NAME = PROFILE_FILE.name if PROFILE_FILE.exists() else PROFILE_EXAMPLE_FILE.name
 ASSISTANT_NAME = str(_PROFILE.get("assistant_name") or "KunResearch")
@@ -116,9 +118,17 @@ REPO_SNAPSHOT_TTL_DAYS = 21
 REPO_SNAPSHOT_MAX_ENTRIES = 250
 MEMORY_EVENT_LIMIT = 20
 
-# --- DingTalk Messaging ---
+# --- DingTalk Messaging & Group Guest Controls ---
 DINGTALK_MAX_CHARS = 3800
 DINGTALK_API_BASE = "https://api.dingtalk.com"
+GROUP_CHAT_ALLOW_GUESTS = bool(_GROUP.get("allow_guests", False))
+GROUP_ALLOWED_CONVERSATION_IDS = list(_GROUP.get("allowed_conversation_ids") or [])
+GROUP_GUEST_DAILY_LIMIT = int(_GROUP.get("guest_daily_limit", 30))
+GROUP_GUEST_ALLOW_PRO = bool(_GROUP.get("guest_allow_pro", False))
+
+# --- General Web Search ---
+WEB_SEARCH_ENABLED = bool(_WEB_SEARCH.get("enabled", True))
+WEB_SEARCH_PROVIDER = str(_WEB_SEARCH.get("provider") or "openai").lower()  # "openai" (DDG fallback) | "duckduckgo"
 
 # --- User-Customizable Research Profile ---
 NEWS_SECTION_2_TITLE = str(_PROFILE.get("news_section_2_title") or "垂直领域重点进展")

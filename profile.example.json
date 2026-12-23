@@ -3,6 +3,16 @@
   "proxy_url": "http://127.0.0.1:7897",
   "proxy_fallback_url": "socks5h://127.0.0.1:7897",
   "use_proxy": true,
+  "group_chat": {
+    "allow_guests": false,
+    "allowed_conversation_ids": [],
+    "guest_daily_limit": 30,
+    "guest_allow_pro": false
+  },
+  "web_search": {
+    "enabled": true,
+    "provider": "openai"
+  },
   "models": {
     "fast": "gpt-4o-mini",
     "standard": "gpt-4o",

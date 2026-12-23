@@ -64,6 +64,8 @@ Copy-Item profile.example.json profile.json
 
 编辑 `profile.json`，按需修改以下字段：
 - `use_proxy` / `proxy_url` / `proxy_fallback_url`：代理配置（海外直连设 `use_proxy: false`）
+- `group_chat`：控制是否允许群里其他成员 `@机器人` 聊天（默认 `allow_guests: false`；设为 `true` 后访客可聊天/检索/分析链接，但无管理员开关权限、独立日额度 `guest_daily_limit`、且默认不触发 `pro` 旗舰模型；可用 `allowed_conversation_ids` 限定白名单群）
+- `web_search`：通用联网搜索（默认 `enabled: true, provider: "openai"`，优先使用 OpenAI Responses API 原生 `web_search`，异常或第三方兼容端点自动回退免 Key 的 DuckDuckGo HTML 搜索；也可直接设 `provider: "duckduckgo"`）
 - `models`：`fast` / `standard` / `pro` 三层模型名（运行下一步 `setup_secrets.py` 后会自动列出你账户 `/v1/models` 可用的模型）
 - `news_section_2_title`：AI 资讯日报的第二板块标题
 - `research.summary`：你的研究课题一句话描述

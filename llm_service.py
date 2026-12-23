@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 import config
 from proxy_net import EVENTS, overseas_session
 from secret_store import get_secret
+from sources import web_search as ddg_search
 from state_store import StateStore
 
 def _build_baselines_str() -> str:
@@ -47,12 +49,19 @@ def _build_deep_read_prompt() -> str:
 若信息不足或文中未提及某细节，请直接写“文中未提及”，绝不编造。"""
 
 
+def _now_bjt_label() -> str:
+    dt = datetime.now(config.TZ_CN)
+    wd = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")[dt.weekday()]
+    return dt.strftime(f"%Y-%m-%d %H:%M ({wd}, UTC+8)")
+
+
 def _build_chat_system_prompt() -> str:
     baselines = _build_baselines_str()
     return (
-        f"你是用户的私人科研与 AI 工程助手 {config.ASSISTANT_NAME}。回复简洁、专业、直击要点，使用中文 Markdown。"
+        f"你是用户的私人科研与 AI 工程助手 {config.ASSISTANT_NAME}。当前北京时间：{_now_bjt_label()}。"
+        "回复简洁、自然、直击要点，使用中文 Markdown；既能处理日常通用问答，也擅长科研与 AI 工程问题。"
         f"用户研究聚焦：{config.RESEARCH_SUMMARY}；关注基线：{baselines}。"
-        "绝不编造不存在的论文细节、链接或数字。"
+        "绝不编造不存在的论文细节、实时数据、链接或数字。"
     )
 
 
@@ -101,6 +110,7 @@ class LLMService:
             "report": ("report_fast", config.REPORT_FAST_LIMIT),
             "alert": ("alert_fast", config.ALERT_FAST_LIMIT),
             "chat": ("chat_fast", config.CHAT_FAST_LIMIT),
+            "guest_chat": ("guest_chat", config.GROUP_GUEST_DAILY_LIMIT),
         }
         field, cap = limit_map.get(bucket, ("chat_fast", config.CHAT_FAST_LIMIT))
         if int(counters.get(field, 0)) >= cap:
@@ -339,7 +349,7 @@ class LLMService:
         )
 
     # --- Intent Router & Interactive Chat / Live Search / Deep Read ---
-    def classify_intent(self, user_text: str) -> Dict[str, Any]:
+    def classify_intent(self, user_text: str, bucket: str = "chat") -> Dict[str, Any]:
         """Use FAST_MODEL only when deterministic rules don't match."""
         prompt = (
             "判断用户消息意图并提取参数，严格返回 JSON：\n"
@@ -349,15 +359,16 @@ class LLMService:
             "- search_github（按用户指定主题实时去 GitHub 搜项目，必须提取简洁英文 query，<=3个OR/AND）\n"
             "- search_arxiv（按用户指定主题实时搜 arXiv 论文，提取英文 query）\n"
             "- search_news（按用户指定主题实时搜近期新闻，提取 query）\n"
+            "- web_search（通用联网搜索：实时天气、最新事实/版本/价格/政策、网页资料查询、「帮我搜一下/查一下 xxx」）\n"
             "- deep_read（深度精读/分析缓存里的第 X 篇论文或项目，填 index 从 1 开始）\n"
-            "- chat（普通自由对话、概念解释、代码思路、论文讨论、对比分析）\n"
+            "- chat（普通自由对话、常识解释、代码思路、翻译润色、不需要联网查实时信息的问答）\n"
             '格式：{"action":"...","query":"...","index":null,"sort":"stars","days":null,"use_pro":false}\n'
             "如果用户明确要求深度分析/严谨推导/对比论文/用 pro，use_pro 设为 true。\n\n"
             f"用户消息：{user_text}"
         )
         txt = self._chat_completion(
             [{"role": "system", "content": "你是精准的意图路由器，只输出合法 JSON。"}, {"role": "user", "content": prompt}],
-            bucket="chat",
+            bucket=bucket,
             temperature=0.0,
             max_tokens=220,
         )
@@ -371,7 +382,7 @@ class LLMService:
             "use_pro": bool(parsed.get("use_pro", False)),
         }
 
-    def summarize_search_results(self, kind: str, user_query: str, results: List[Dict[str, Any]]) -> str:
+    def summarize_search_results(self, kind: str, user_query: str, results: List[Dict[str, Any]], bucket: str = "chat") -> str:
         if not results:
             return f"未检索到与「{user_query}」相关的 {kind} 结果。"
         if kind == "github":
@@ -395,7 +406,7 @@ class LLMService:
         )
         return self._chat_completion(
             [{"role": "system", "content": _build_chat_system_prompt()}, {"role": "user", "content": prompt}],
-            bucket="chat",
+            bucket=bucket,
             tier="standard",
             max_tokens=1500,
         )
@@ -407,6 +418,8 @@ class LLMService:
         content: str,
         source_mode: str,
         user_question: str = "",
+        bucket: str = "chat",
+        allow_pro: bool = True,
     ) -> str:
         mode_note = {
             "arxiv_html_in_memory": "已基于 arXiv HTML 全文（纯内存读取，未落盘）分析。",
@@ -421,13 +434,20 @@ class LLMService:
         )
         return self._chat_completion(
             [{"role": "system", "content": _build_deep_read_prompt()}, {"role": "user", "content": user_msg}],
-            bucket="chat",
-            use_pro=True,
+            bucket=bucket,
+            tier="pro" if allow_pro else "standard",
             temperature=0.2,
             max_tokens=2600,
         )
 
-    def analyze_github_repo(self, meta: Optional[Dict[str, Any]], readme: str, user_question: str = "") -> str:
+    def analyze_github_repo(
+        self,
+        meta: Optional[Dict[str, Any]],
+        readme: str,
+        user_question: str = "",
+        bucket: str = "chat",
+        allow_pro: bool = True,
+    ) -> str:
         meta_txt = (
             f"仓库: {meta['full_name']} | ⭐{meta['stars']} | 语言: {meta['language']} | 更新: {meta['pushed_at'][:10]}\n"
             f"简介: {meta['description']}\n链接: {meta['url']}"
@@ -439,10 +459,10 @@ class LLMService:
             + (f"用户关注点：{user_question}\n" if user_question else "")
             + f"\n请用中文简洁专业地分析这个项目：核心解决什么问题、技术栈/架构亮点、复现与上手难度、对「{config.RESEARCH_SUMMARY}」的参考价值。\n\n--- README（纯内存读取）---\n{readme[: config.README_MAX_CHARS]}"
         )
-        use_pro = bool(user_question and any(k in user_question for k in ("深度", "仔细", "pro", "对比")))
+        use_pro = allow_pro and bool(user_question and any(k in user_question for k in ("深度", "仔细", "pro", "对比")))
         return self._chat_completion(
             [{"role": "system", "content": _build_chat_system_prompt()}, {"role": "user", "content": prompt}],
-            bucket="chat",
+            bucket=bucket,
             tier="pro" if use_pro else "standard",
             max_tokens=1800,
         )
@@ -453,6 +473,7 @@ class LLMService:
         user_text: str,
         context_note: str = "",
         use_pro: bool = False,
+        bucket: str = "chat",
     ) -> Tuple[str, str]:
         """General conversation with short in-memory history. Returns (reply, model_used)."""
         sys_content = _build_chat_system_prompt()
@@ -465,9 +486,89 @@ class LLMService:
         resolved_tier = "pro" if use_pro else "standard"
         reply = self._chat_completion(
             msgs,
-            bucket="chat",
+            bucket=bucket,
             tier=resolved_tier,
             temperature=0.35 if not use_pro else 0.2,
             max_tokens=2000,
         )
         return reply, (config.PRO_MODEL if use_pro else config.STANDARD_MODEL)
+
+    def web_search_answer(
+        self,
+        user_query: str,
+        search_query: str = "",
+        bucket: str = "chat",
+        history: Optional[List[Dict[str, str]]] = None,
+    ) -> str:
+        """General real-time web search using OpenAI Responses web_search, falling back to DuckDuckGo HTML."""
+        api_key = get_secret("OPENAI_API_KEY")
+        if not api_key:
+            raise RuntimeError("OPENAI_API_KEY 未配置，请先运行 setup_secrets.py")
+
+        q = (search_query or user_query).strip()
+        if config.WEB_SEARCH_PROVIDER != "duckduckgo":
+            self._check_and_reserve(bucket=bucket, use_pro=False)
+            model = config.STANDARD_MODEL if bucket == "chat" else config.FAST_MODEL
+            # Build concise prompt with current Beijing time and short context
+            ctx = ""
+            if history:
+                recent = history[-4:]
+                ctx = "最近对话：\n" + "\n".join(f"{t['role']}: {t['content'][:300]}" for t in recent) + "\n\n"
+            inp = (
+                f"当前北京时间：{_now_bjt_label()}。\n"
+                f"{ctx}请联网检索并简洁准确地用中文 Markdown 回答以下问题，文末附上主要参考链接：\n{user_query}"
+            )
+            try:
+                r = overseas_session.post(
+                    f"{config.OPENAI_BASE_URL}/responses",
+                    headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                    json={
+                        "model": model,
+                        "tools": [{"type": "web_search"}],
+                        "input": inp,
+                    },
+                    timeout=config.LLM_TIMEOUT,
+                )
+                if r.status_code == 200:
+                    data = r.json()
+                    txt = (data.get("output_text") or "").strip()
+                    if not txt:
+                        parts: List[str] = []
+                        urls: List[str] = []
+                        for out in data.get("output") or []:
+                            for c in out.get("content") or []:
+                                if c.get("type") == "output_text":
+                                    parts.append(c.get("text") or "")
+                                    for ann in c.get("annotations") or []:
+                                        if ann.get("type") == "url_citation" and ann.get("url"):
+                                            u = ann["url"]
+                                            t = ann.get("title") or u
+                                            link = f"[{t}]({u})"
+                                            if link not in urls:
+                                                urls.append(link)
+                        txt = "".join(parts).strip()
+                        if urls and "http" not in txt:
+                            txt += "\n\n**参考来源**：" + " | ".join(urls[:5])
+                    if txt:
+                        return txt
+                else:
+                    EVENTS.warn("web_search", f"Responses API HTTP {r.status_code}, falling back to DDG")
+            except Exception as e:
+                EVENTS.warn("web_search", f"Responses API err ({type(e).__name__}), falling back to DDG")
+
+        # Fallback: free DuckDuckGo HTML search + LLM synthesis
+        hits = ddg_search.search_duckduckgo(q, max_results=6)
+        if not hits:
+            return f"暂未联网检索到「{q}」的可靠结果，请换个关键词重试。"
+        lines = [f"{i+1}. {h['title']}\n   {h['snippet']}\n   {h['url']}" for i, h in enumerate(hits)]
+        prompt = (
+            f"当前北京时间：{_now_bjt_label()}。\n用户问题：{user_query}\n"
+            "请基于以下 DuckDuckGo 实时搜索结果用中文简洁回答，并保留关键来源链接（不要编造结果里没有的信息）：\n\n"
+            + "\n\n".join(lines)
+        )
+        return self._chat_completion(
+            [{"role": "system", "content": _build_chat_system_prompt()}, {"role": "user", "content": prompt}],
+            bucket=bucket,
+            tier="standard" if bucket == "chat" else "fast",
+            max_tokens=1400,
+        )
