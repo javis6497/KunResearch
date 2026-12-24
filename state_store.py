@@ -32,6 +32,8 @@ def _default_state() -> Dict[str, Any]:
             "last_ai_report_date": "",
             "last_paper_report_date": "",
             "last_github_report_date": "",
+            "last_weekly_report_date": "",
+            "ddl_notified": {},  # "CVPR-2027:30d" -> True
             "retries": {},       # "YYYY-MM-DD:task" -> count
             "fail_alerted": {},  # "YYYY-MM-DD:task" -> bool
         },
@@ -54,12 +56,26 @@ def _default_state() -> Dict[str, Any]:
         },
         "baselines": {
             "resets_initialized": False,
+            "scholar_initialized": False,
+            "repo_watch_initialized": False,
         },
         "push_target": {
             "group_id": "",
             "group_title": "",
             "also_dm": False,
         },
+        "preferences": {
+            "boost": {},  # keyword -> weight (1.0 - 5.0)
+            "mute": {},   # keyword -> weight (1.0 - 5.0)
+        },
+        "watches": {
+            "repos": {},       # "owner/repo" -> {"last_tag": str, "ts": float, "user_added": bool}
+            "code": {},        # "arxiv_id" -> {"title": str, "url": str, "added_ts": float, "found": bool}
+            "papers": [],      # extra user-added paper queries
+            "authors": [],     # extra user-added author names
+        },
+        "reminders": [],       # [{"id": str, "due_ts": float, "text": str, "group_id": str, "creator_id": str}]
+        "weekly_highlights": [],  # [{"ts": float, "kind": str, "title": str, "url": str, "score": float}]
     }
 
 
@@ -160,6 +176,17 @@ class StateStore:
                 kept_snaps = dict(ordered_s[: config.REPO_SNAPSHOT_MAX_ENTRIES])
             self._data["repo_snapshots"] = kept_snaps
 
+            # Prune old code watches (> 90d) and old weekly highlights (> 10d)
+            code_w = self._data.setdefault("watches", {}).setdefault("code", {})
+            code_cutoff = now - 90 * 86400
+            self._data["watches"]["code"] = {
+                k: v for k, v in code_w.items()
+                if isinstance(v, dict) and float(v.get("added_ts", now)) >= code_cutoff and not v.get("found")
+            }
+            wh = self._data.get("weekly_highlights") or []
+            wh_cutoff = now - 10 * 86400
+            self._data["weekly_highlights"] = [x for x in wh if isinstance(x, dict) and float(x.get("ts", 0)) >= wh_cutoff][-45:]
+
             if save:
                 self._save_unlocked()
         return removed
@@ -252,6 +279,192 @@ class StateStore:
                 "group_title": str(group_title or "").strip()[:60],
                 "also_dm": bool(also_dm),
             }
+            self._save_unlocked()
+
+    # --- Positive / Negative Feedback Preferences ---
+    def get_preferences(self) -> Dict[str, Dict[str, float]]:
+        with self._lock:
+            p = self._data.get("preferences") or {}
+            return {"boost": dict(p.get("boost") or {}), "mute": dict(p.get("mute") or {})}
+
+    def adjust_preference(self, terms: List[str], positive: bool = True, delta: float = 1.0) -> List[str]:
+        cleaned = [t.strip().lower()[:40] for t in terms if t and len(t.strip()) >= 2]
+        if not cleaned:
+            return []
+        with self._lock:
+            prefs = self._data.setdefault("preferences", {"boost": {}, "mute": {}})
+            target = prefs.setdefault("boost" if positive else "mute", {})
+            opposite = prefs.setdefault("mute" if positive else "boost", {})
+            for term in cleaned:
+                opposite.pop(term, None)
+                target[term] = round(min(5.0, float(target.get(term, 0.0)) + delta), 2)
+            # Keep compact (max 40 terms per bucket)
+            if len(target) > 40:
+                top = sorted(target.items(), key=lambda kv: kv[1], reverse=True)[:40]
+                prefs["boost" if positive else "mute"] = dict(top)
+            self._save_unlocked()
+        return cleaned
+
+    def reset_preferences(self) -> None:
+        with self._lock:
+            self._data["preferences"] = {"boost": {}, "mute": {}}
+            self._save_unlocked()
+
+    # --- Watches: Repos, Paper Code Radar, Extra Papers & Authors ---
+    def get_watches(self) -> Dict[str, Any]:
+        with self._lock:
+            w = self._data.get("watches") or {}
+            return {
+                "repos": dict(w.get("repos") or {}),
+                "code": dict(w.get("code") or {}),
+                "papers": list(w.get("papers") or []),
+                "authors": list(w.get("authors") or []),
+            }
+
+    def upsert_repo_watch(self, full_name: str, last_tag: Optional[str] = None, user_added: bool = False) -> Optional[str]:
+        key = full_name.strip()
+        with self._lock:
+            repos = self._data.setdefault("watches", {}).setdefault("repos", {})
+            prev = repos.get(key) or {}
+            prev_tag = prev.get("last_tag")
+            repos[key] = {
+                "last_tag": last_tag if last_tag is not None else (prev_tag or ""),
+                "ts": round(time.time(), 1),
+                "user_added": bool(user_added or prev.get("user_added")),
+            }
+            self._save_unlocked()
+            return prev_tag
+
+    def remove_repo_watch(self, full_name: str) -> bool:
+        with self._lock:
+            repos = self._data.setdefault("watches", {}).setdefault("repos", {})
+            if full_name in repos:
+                repos.pop(full_name)
+                self._save_unlocked()
+                return True
+        return False
+
+    def add_code_watch(self, arxiv_id: str, title: str, url: str) -> None:
+        with self._lock:
+            cw = self._data.setdefault("watches", {}).setdefault("code", {})
+            cw[arxiv_id] = {"title": title[:100], "url": url, "added_ts": round(time.time(), 1), "found": False}
+            if len(cw) > 30:
+                ordered = sorted(cw.items(), key=lambda kv: float(kv[1].get("added_ts", 0)), reverse=True)[:30]
+                self._data["watches"]["code"] = dict(ordered)
+            self._save_unlocked()
+
+    def mark_code_watch_found(self, arxiv_id: str) -> None:
+        with self._lock:
+            cw = self._data.setdefault("watches", {}).setdefault("code", {})
+            if arxiv_id in cw:
+                cw[arxiv_id]["found"] = True
+                self._save_unlocked()
+
+    def add_watched_paper(self, query: str) -> None:
+        q = query.strip()[:120]
+        if not q:
+            return
+        with self._lock:
+            lst = self._data.setdefault("watches", {}).setdefault("papers", [])
+            if q not in lst:
+                lst.append(q)
+                self._data["watches"]["papers"] = lst[-20:]
+                self._save_unlocked()
+
+    def add_watched_author(self, name: str) -> None:
+        n = name.strip()[:80]
+        if not n:
+            return
+        with self._lock:
+            lst = self._data.setdefault("watches", {}).setdefault("authors", [])
+            if n not in lst:
+                lst.append(n)
+                self._data["watches"]["authors"] = lst[-20:]
+                self._save_unlocked()
+
+    # --- Natural Language Reminders ---
+    def add_reminder(self, due_ts: float, text: str, group_id: str = "", creator_id: str = "") -> Dict[str, Any]:
+        rid = make_fingerprint(f"{due_ts}:{text}:{time.time()}")[:6]
+        entry = {
+            "id": rid,
+            "due_ts": round(float(due_ts), 1),
+            "text": text.strip()[:180],
+            "group_id": group_id,
+            "creator_id": creator_id,
+        }
+        with self._lock:
+            rems = self._data.setdefault("reminders", [])
+            rems.append(entry)
+            rems.sort(key=lambda x: float(x.get("due_ts", 0)))
+            self._data["reminders"] = rems[:50]
+            self._save_unlocked()
+        return entry
+
+    def list_reminders(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            return [dict(r) for r in (self._data.get("reminders") or [])]
+
+    def pop_due_reminders(self, now_ts: Optional[float] = None) -> List[Dict[str, Any]]:
+        ts = now_ts if now_ts is not None else time.time()
+        with self._lock:
+            rems = self._data.get("reminders") or []
+            due = [r for r in rems if float(r.get("due_ts", 0)) <= ts]
+            if due:
+                self._data["reminders"] = [r for r in rems if float(r.get("due_ts", 0)) > ts]
+                self._save_unlocked()
+            return due
+
+    def delete_reminder(self, rid_or_index: str) -> Optional[Dict[str, Any]]:
+        key = rid_or_index.strip()
+        with self._lock:
+            rems = self._data.get("reminders") or []
+            if key.isdigit():
+                idx = int(key) - 1
+                if 0 <= idx < len(rems):
+                    removed = rems.pop(idx)
+                    self._save_unlocked()
+                    return removed
+            for i, r in enumerate(rems):
+                if r.get("id") == key:
+                    removed = rems.pop(i)
+                    self._save_unlocked()
+                    return removed
+        return None
+
+    # --- Weekly Digest Highlights ---
+    def add_weekly_highlight(self, kind: str, title: str, url: str, score: float = 0.0, now_ts: Optional[float] = None) -> None:
+        ts = now_ts if now_ts is not None else time.time()
+        with self._lock:
+            wh = self._data.setdefault("weekly_highlights", [])
+            if any(x.get("url") == url for x in wh):
+                return
+            wh.append({"ts": round(ts, 1), "kind": kind, "title": title[:110], "url": url, "score": round(float(score), 1)})
+            self._data["weekly_highlights"] = wh[-45:]
+            self._save_unlocked()
+
+    def get_weekly_highlights(self, days: int = 7, now_ts: Optional[float] = None) -> List[Dict[str, Any]]:
+        ts = now_ts if now_ts is not None else time.time()
+        cutoff = ts - days * 86400
+        with self._lock:
+            return [dict(x) for x in (self._data.get("weekly_highlights") or []) if float(x.get("ts", 0)) >= cutoff]
+
+    def clear_weekly_highlights(self) -> None:
+        with self._lock:
+            self._data["weekly_highlights"] = []
+            self._save_unlocked()
+
+    # --- Conference DDL Reminder Dedup ---
+    def is_ddl_notified(self, key: str) -> bool:
+        with self._lock:
+            return bool(self._data["schedule"].get("ddl_notified", {}).get(key, False))
+
+    def mark_ddl_notified(self, key: str) -> None:
+        with self._lock:
+            dn = self._data["schedule"].setdefault("ddl_notified", {})
+            dn[key] = True
+            if len(dn) > 100:
+                keys = list(dn.keys())[-80:]
+                self._data["schedule"]["ddl_notified"] = {k: dn[k] for k in keys}
             self._save_unlocked()
 
     # --- Persisted Toggles ---

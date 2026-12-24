@@ -7,7 +7,7 @@ import json
 import re
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, List, Optional
 
 import dingtalk_stream
@@ -17,7 +17,7 @@ import config
 from llm_service import LLMService, QuotaExceededError
 from proxy_net import EVENTS, clear_process_proxy_env_for_dingtalk, direct_session, probe_proxy_and_dingtalk
 from secret_store import get_active_store_label, get_secret
-from sources import github_hot, news, papers, resets
+from sources import conferences, github_hot, news, papers, resets, scholar, watch, web_reader
 from state_store import StateStore
 
 
@@ -205,8 +205,43 @@ def _cn_index_to_int(text: str) -> Optional[int]:
     return cn_map.get(raw)
 
 
+def _cn_indices_to_ints(text: str) -> List[int]:
+    cn_map = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+    out: List[int] = []
+    for raw in re.findall(r"第\s*(\d+|[一二三四五六七八九十])\s*[篇条个]?", text):
+        v = int(raw) if raw.isdigit() else cn_map.get(raw)
+        if v and v not in out:
+            out.append(v)
+    return out
+
+
+def _parse_reminder_rule(text: str, now_bjt: datetime) -> Optional[Dict[str, Any]]:
+    """Fast zero-LLM parser for common Chinese reminder patterns."""
+    # Relative: "2小时后提醒我xxx" / "30分钟后提醒我xxx" / "1天后提醒我xxx"
+    m = re.search(r"(\d+)\s*(分钟|小时|天)\s*后\s*提醒(?:我)?\s*(.+)", text)
+    if m:
+        val, unit, body = int(m.group(1)), m.group(2), m.group(3).strip()
+        delta = timedelta(minutes=val) if unit == "分钟" else (timedelta(hours=val) if unit == "小时" else timedelta(days=val))
+        due = now_bjt + delta
+        return {"due_ts": due.timestamp(), "due_bjt": due.strftime("%Y-%m-%d %H:%M"), "text": body[:160]}
+    # Day + HH:MM: "明天15:00提醒我xxx" / "今天下午3点半提醒我xxx"
+    m2 = re.search(r"(今天|明天|后天)\s*(上午|早上|下午|晚上)?\s*(\d{1,2})\s*(?:[:：点时])\s*(\d{1,2}|半)?\s*提醒(?:我)?\s*(.+)", text)
+    if m2:
+        day_w, period, h_s, min_s, body = m2.groups()
+        h = int(h_s)
+        mm = 30 if min_s == "半" else (int(min_s) if min_s and min_s.isdigit() else 0)
+        if period in ("下午", "晚上") and h < 12:
+            h += 12
+        day_off = {"今天": 0, "明天": 1, "后天": 2}[day_w]
+        due = (now_bjt + timedelta(days=day_off)).replace(hour=min(23, h), minute=min(59, mm), second=0, microsecond=0)
+        if due <= now_bjt:
+            due += timedelta(days=1)
+        return {"due_ts": due.timestamp(), "due_bjt": due.strftime("%Y-%m-%d %H:%M"), "text": body.strip()[:160]}
+    return None
+
+
 class ConversationRouter:
-    """Thread-safe handler for rules + LLM routing + live search + full-text paper/repo analysis + free chat."""
+    """Thread-safe handler for rules + LLM routing + live search + full-text paper/repo/web analysis + reminders + watches."""
 
     def __init__(
         self,
@@ -216,6 +251,7 @@ class ConversationRouter:
         memory_cache: Dict[str, Any],
         report_runners: Dict[str, Callable[[bool], str]],
         poll_timestamps_fn: Callable[[], Dict[str, str]],
+        notifier_names: Optional[List[str]] = None,
     ):
         self.state = state
         self.llm = llm
@@ -223,6 +259,7 @@ class ConversationRouter:
         self.memory_cache = memory_cache
         self.report_runners = report_runners
         self.poll_timestamps_fn = poll_timestamps_fn
+        self.notifier_names = notifier_names or ["dingtalk"]
         self._histories: Dict[str, List[Dict[str, str]]] = {}
         self._lock = threading.Lock()
 
@@ -262,6 +299,9 @@ class ConversationRouter:
             push_label = f"群聊`{gname}`" + (" + 私聊" if pt["also_dm"] else "")
         else:
             push_label = "仅私聊"
+        prefs = self.state.get_preferences()
+        watches = self.state.get_watches()
+        rems = self.state.list_reminders()
         recent_ev = EVENTS.recent(8)
         ev_block = "\n".join(f"  - `{e}`" for e in recent_ev) if recent_ev else "  - 暂无异常/事件"
         return "\n".join([
@@ -269,7 +309,8 @@ class ConversationRouter:
             f"- **时间**：{datetime.now(config.TZ_CN).strftime('%Y-%m-%d %H:%M:%S')} (UTC+8)",
             f"- **凭证存储**：{get_active_store_label()}",
             f"- **网络探测**：代理 `{net.get('proxy_port')}` | OpenAI `{net.get('proxy_openai', '跳过')}` | 钉钉 `{net.get('dingtalk_direct')}`",
-            f"- **主动推送目标**：{push_label}",
+            f"- **主动推送目标**：{push_label} | **通知通道**：`{', '.join(self.notifier_names)}`",
+            f"- **v4 状态**：关注仓库 `{len(set(config.WATCHED_REPOS) | set(watches['repos']))}` | 催代码 `{len(watches['code'])}` | 偏好词 `+{len(prefs['boost'])}/-{len(prefs['mute'])}` | 待触发提醒 `{len(rems)}`",
             f"- **配置档案**：`{config.ACTIVE_PROFILE_NAME}` | **模型（三层路由）**：FAST `{config.FAST_MODEL}` | STD `{config.STANDARD_MODEL}` | PRO `{config.PRO_MODEL}`",
             f"- **今日额度**：日报FAST `{c['report_fast']}/{config.REPORT_FAST_LIMIT}` | 速报FAST `{c['alert_fast']}/{config.ALERT_FAST_LIMIT}` | 对话FAST `{c['chat_fast']}/{config.CHAT_FAST_LIMIT}` | 群访客 `{c.get('guest_chat', 0)}/{config.GROUP_GUEST_DAILY_LIMIT}` | Reset `{c['reset_llm']}/{config.RESET_LLM_DAILY_LIMIT}` | PRO `{c['pro']}/{config.DAILY_PRO_LIMIT}`",
             f"- **P1 即时速报**：今日 `{c['p1_alerts']}/{config.MAX_DAILY_P1_ALERTS}` 条 | **群聊访客**：`{'开放' if config.GROUP_CHAT_ALLOW_GUESTS else '仅本人'}`（访客PRO=`{config.GROUP_GUEST_ALLOW_PRO}`）",
@@ -354,6 +395,162 @@ class ConversationRouter:
             wd = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")[dt.weekday()]
             return f"现在是北京时间 **{dt.strftime('%Y-%m-%d %H:%M:%S')}**（{wd}）。"
 
+        # --- #8 Natural Language Reminders ---
+        if t in ("查看提醒", "我的提醒", "提醒列表"):
+            rems = self.state.list_reminders()
+            if not rems:
+                return "当前没有待触发的定时提醒。你可以发：`2小时后提醒我看实验结果` 或 `明天15:00提醒我组会`。"
+            lines = ["### ⏰ 待触发定时提醒"]
+            for i, r in enumerate(rems, 1):
+                due_s = datetime.fromtimestamp(float(r["due_ts"]), tz=config.TZ_CN).strftime("%m-%d %H:%M")
+                lines.append(f"{i}. `{due_s}` — {r['text']}（ID: `{r['id']}`）")
+            lines.append("\n回复 `取消提醒 1` 可删除对应提醒。")
+            return "\n".join(lines)
+        m_del_rem = re.match(r"^(?:取消提醒|删除提醒)\s*(\S+)$", t)
+        if m_del_rem:
+            removed = self.state.delete_reminder(m_del_rem.group(1))
+            return f"已取消提醒：{removed['text']}" if removed else "未找到该编号的提醒（发「查看提醒」确认编号）。"
+        if "提醒我" in t and len(t) <= 120:
+            now_bjt = datetime.now(config.TZ_CN)
+            parsed_rem = _parse_reminder_rule(t, now_bjt) or self.llm.parse_reminder_nl(t, now_bjt, bucket=bucket)
+            if not parsed_rem:
+                return "没解析出具体时间，请试试这样说：`2小时后提醒我看训练` 或 `明天下午3点提醒我组会`。"
+            gid = (group_ctx or {}).get("group_id", "")
+            entry = self.state.add_reminder(parsed_rem["due_ts"], parsed_rem["text"], group_id=gid)
+            return f"✅ 已设好提醒：**`{parsed_rem['due_bjt']}`**（北京时间）\n- 事项：{entry['text']}\n- 编号：`{entry['id']}`（发「查看提醒」或「取消提醒 {entry['id']}」管理）"
+
+        # --- #5 Feedback Preference Loop (Admin Only) ---
+        if t in ("查看偏好", "偏好列表"):
+            if not is_admin:
+                return admin_only_reply
+            prefs = self.state.get_preferences()
+            b_txt = ", ".join(f"`{k}`(+{v})" for k, v in prefs["boost"].items()) or "无"
+            m_txt = ", ".join(f"`{k}`(-{v})" for k, v in prefs["mute"].items()) or "无"
+            return f"### 🎯 当前推送偏好\n- **偏好加权**：{b_txt}\n- **降权/少推**：{m_txt}\n- 可回复 `偏好关键词 xxx` / `屏蔽关键词 xxx` / `赞第 2 篇` / `少推第 3 条` / `重置偏好`"
+        if t == "重置偏好":
+            if not is_admin:
+                return admin_only_reply
+            self.state.reset_preferences()
+            return "已清空全部正负反馈偏好权重。"
+        m_pref = re.match(r"^(偏好关键词|多推关键词|喜欢关键词|屏蔽关键词|少推关键词)\s+(.+)$", t)
+        if m_pref:
+            if not is_admin:
+                return admin_only_reply
+            is_pos = m_pref.group(1).startswith(("偏好", "多推", "喜欢"))
+            raw_terms = re.split(r"[,，、\s]+", m_pref.group(2).strip())
+            saved = self.state.adjust_preference(raw_terms, positive=is_pos, delta=1.5)
+            tag = "偏好加权" if is_pos else "降权/少推"
+            return f"已更新{tag}词：{', '.join(f'`{x}`' for x in saved)}"
+        if any(k in t for k in ("赞第", "多推第", "喜欢第", "少推第", "踩第")):
+            idx_fb = _cn_index_to_int(t)
+            if idx_fb is not None:
+                if not is_admin:
+                    return admin_only_reply
+                is_pos = any(k in t for k in ("赞第", "多推第", "喜欢第"))
+                return self._handle_item_feedback(idx_fb, positive=is_pos)
+
+        # --- #1 Scholar Radar & #2 Repo/Code Watches ---
+        if any(k in t for k in ("查引用雷达", "引用雷达", "关注作者动态")) and len(t) <= 18:
+            watches = self.state.get_watches()
+            wp = list(dict.fromkeys(list(config.WATCHED_PAPERS) + list(watches["papers"])))
+            wa = list(dict.fromkeys(list(config.WATCHED_AUTHORS) + list(watches["authors"])))
+            return scholar.format_scholar_snapshot(scholar.fetch_scholar_radar(wp, wa))
+        if t in ("查看关注列表", "关注列表"):
+            watches = self.state.get_watches()
+            repos = list(dict.fromkeys(list(config.WATCHED_REPOS) + list(watches["repos"].keys())))
+            wp = list(dict.fromkeys(list(config.WATCHED_PAPERS) + list(watches["papers"])))
+            wa = list(dict.fromkeys(list(config.WATCHED_AUTHORS) + list(watches["authors"])))
+            cw = watches["code"]
+            return "\n".join([
+                "### 👁️ 当前关注清单",
+                f"- **基线论文（引用雷达）**：{', '.join(wp) or '无'}",
+                f"- **关注作者**：{', '.join(wa) or '无'}",
+                f"- **关注仓库（Release Watch）**：{', '.join(f'`{r}`' for r in repos) or '无'}",
+                f"- **催代码雷达**：{', '.join(f'`{k}`' for k in cw) or '无'}",
+                f"- **关注顶会**：{', '.join(config.WATCHED_CONFERENCES)}",
+            ])
+        m_wrepo = re.match(r"^(关注仓库|取消关注仓库)\s+(.+)$", t)
+        if m_wrepo:
+            if not is_admin:
+                return admin_only_reply
+            full = github_hot.extract_repo_full_name(m_wrepo.group(2)) or m_wrepo.group(2).strip()
+            if "/" not in full:
+                return "请提供 `owner/repo` 或完整 GitHub 仓库链接。"
+            if m_wrepo.group(1) == "取消关注仓库":
+                ok = self.state.remove_repo_watch(full)
+                return f"已取消关注仓库 `{full}`。" if ok else f"关注列表中未找到 `{full}`。"
+            rel = watch.fetch_latest_release_or_tag(full)
+            tag = rel["tag"] if rel else ""
+            self.state.upsert_repo_watch(full, last_tag=tag, user_added=True)
+            return f"✅ 已加入仓库 Release 监控：`{full}`（当前版本基线：`{tag or '暂无Release'}`）。"
+        m_wpaper = re.match(r"^关注论文\s+(.+)$", t)
+        if m_wpaper:
+            if not is_admin:
+                return admin_only_reply
+            self.state.add_watched_paper(m_wpaper.group(1))
+            return f"✅ 已将「{m_wpaper.group(1).strip()}」加入引用雷达，后续有新论文引用它时会提醒你。"
+        m_wauth = re.match(r"^关注作者\s+(.+)$", t)
+        if m_wauth:
+            if not is_admin:
+                return admin_only_reply
+            self.state.add_watched_author(m_wauth.group(1))
+            return f"✅ 已将作者「{m_wauth.group(1).strip()}」加入新作追踪。"
+        if any(k in t for k in ("催代码", "盯一下", "盯代码")) and ("代码" in t or papers.extract_arxiv_id(t)):
+            if not is_admin:
+                return admin_only_reply
+            aid_cw = papers.extract_arxiv_id(t)
+            title_cw = ""
+            if not aid_cw:
+                idx_cw = _cn_index_to_int(t)
+                target = self._resolve_cached_paper(idx_cw) if idx_cw else None
+                if target:
+                    aid_cw = target.get("arxiv_id") or papers.extract_arxiv_id(target.get("url", ""))
+                    title_cw = target.get("title", "")
+            if not aid_cw:
+                return "请指定第几篇论文（如 `盯一下第 2 篇的代码`）或直接发 `催代码 2612.xxxxx`。"
+            if not title_cw:
+                meta = papers.fetch_arxiv_metadata(aid_cw)
+                title_cw = meta["title"] if meta else aid_cw
+            self.state.add_code_watch(aid_cw, title_cw, f"https://arxiv.org/abs/{aid_cw}")
+            return f"✅ 已加入**催代码雷达**：`arXiv:{aid_cw}`（{title_cw[:60]}），一旦检测到官方开源仓库立刻通知你！"
+
+        # --- #4 Conference DDL & OpenReview ---
+        if any(k in low for k in ("近期截稿", "顶会ddl", "顶会 ddl", "查ddl", "查 ddl", "截稿时间")) and len(t) <= 20:
+            return conferences.format_ddl_board(conferences.fetch_conference_ddls())
+        m_or = re.match(r"^(?:查\s*openreview|openreview)\s+(.+)$", t, re.I)
+        if m_or:
+            res = conferences.search_openreview(m_or.group(1).strip(), limit=6)
+            self.memory_cache["last_search"] = res
+            reply = self.llm.summarize_search_results("openreview", t, res, bucket=bucket)
+            self._add_turn(session_key, t, reply)
+            return reply
+
+        # --- #6 Manual Weekly Digest ---
+        if any(k in t for k in ("生成本周周报", "本周周报", "看看本周总结", "本周趋势综述")) and len(t) <= 18:
+            if not is_admin:
+                return admin_only_reply
+            runner = self.report_runners.get("weekly")
+            return runner(False) if runner else "周报模块未启用。"
+
+        # --- #3 Research Writing Shortcuts: BibTeX, Multi-Paper Comparison, Peer Review ---
+        if "bibtex" in low or "引用格式" in t:
+            return self._handle_bibtex(t)
+        if any(t.startswith(p) for p in ("审稿:", "审稿：", "模拟审稿:", "模拟审稿：", "帮我审一下:", "帮我审一下：")):
+            draft = re.sub(r"^(?:审稿|模拟审稿|帮我审一下)[:：]\s*", "", t, count=1)
+            if len(draft) < 40:
+                return "请在「审稿：」后面贴上至少一段完整的 Abstract / Method 草稿。"
+            reply = self.llm.peer_review_draft(draft, bucket=bucket, allow_pro=allow_pro)
+            self._add_turn(session_key, t[:300], reply)
+            return reply
+
+        # Multi-paper comparison (2+ arXiv IDs in message OR "对比第1篇和第3篇")
+        all_aids = list(dict.fromkeys(re.findall(r"(?:arxiv\.org/(?:abs|pdf|html)/)?(\d{4}\.\d{4,5})", t, re.I)))
+        if len(all_aids) >= 2:
+            return self._handle_compare_papers_by_ids(all_aids[:3], t, session_key=session_key, bucket=bucket, allow_pro=allow_pro)
+        cmp_indices = _cn_indices_to_ints(t)
+        if len(cmp_indices) >= 2 and any(k in t for k in ("对比", "比较", "区别")):
+            return self._handle_compare_cached_indices(cmp_indices[:3], t, session_key=session_key, bucket=bucket, allow_pro=allow_pro)
+
         # Direct arXiv link / ID analysis (in-memory full text!)
         aid = papers.extract_arxiv_id(t)
         if aid and ("arxiv" in low or any(k in t for k in ("分析", "精读", "看看", "解读", "总结", "对比", "论文"))):
@@ -363,6 +560,24 @@ class ConversationRouter:
         repo_full = github_hot.extract_repo_full_name(t)
         if repo_full and len(t) < 260:
             return self._handle_github_repo_url(repo_full, t, session_key=session_key, bucket=bucket, allow_pro=allow_pro)
+
+        # --- #7 YouTube transcript & General webpage URL summary (in-memory only!) ---
+        yt_id = web_reader.extract_youtube_id(t)
+        if yt_id:
+            title, transcript, watch_url = web_reader.fetch_youtube_transcript(yt_id)
+            if not transcript:
+                return f"未能提取该 YouTube 视频的字幕（可能未开启字幕或受地区限制）：{watch_url}"
+            reply = self.llm.summarize_web_content("youtube", title, watch_url, transcript, user_question=t, bucket=bucket)
+            self._add_turn(session_key, t, reply)
+            return reply
+
+        gen_url = web_reader.extract_general_url(t)
+        if gen_url and len(t) < 300:
+            title, body = web_reader.fetch_webpage_text(gen_url)
+            if body and len(body) > 200:
+                reply = self.llm.summarize_web_content("webpage", title, gen_url, body, user_question=t, bucket=bucket)
+                self._add_turn(session_key, t, reply)
+                return reply
 
         # Preset triggers (short clear commands; never mark scheduled task complete)
         if any(k in low for k in ("reset", "重置")) and any(k in t for k in ("查", "有没", "最新", "现在", "状态")):
@@ -387,6 +602,107 @@ class ConversationRouter:
             return self._handle_deep_read_index(idx, t, session_key=session_key, bucket=bucket, allow_pro=allow_pro)
 
         return None
+
+    def _resolve_cached_paper(self, idx: int) -> Optional[Dict[str, Any]]:
+        cached_papers = self.memory_cache.get("last_papers") or []
+        cached_search = self.memory_cache.get("last_search") or []
+        if cached_search and 1 <= idx <= len(cached_search) and cached_search[idx - 1].get("kind") in ("arxiv", "paper", "openreview"):
+            return cached_search[idx - 1]
+        if cached_papers and 1 <= idx <= len(cached_papers):
+            return cached_papers[idx - 1]
+        return None
+
+    def _handle_item_feedback(self, idx: int, positive: bool) -> str:
+        item = self._resolve_cached_paper(idx)
+        if not item:
+            cached_news = self.memory_cache.get("last_news") or []
+            if 1 <= idx <= len(cached_news):
+                item = cached_news[idx - 1]
+        if not item:
+            return f"内存缓存中暂无第 {idx} 条记录，可直接用 `偏好关键词 xxx` 或 `屏蔽关键词 xxx`。"
+        terms = self.llm.extract_preference_terms(item.get("title", ""), item.get("summary", ""))
+        if not terms:
+            return "未能从该条目提取出有效主题词，可直接用 `偏好关键词 xxx` 或 `屏蔽关键词 xxx`。"
+        saved = self.state.adjust_preference(terms, positive=positive, delta=1.0)
+        label = "👍 已提高偏好权重" if positive else "👎 已降低推送权重"
+        return f"{label}：{', '.join(f'`{x}`' for x in saved)}（源自：{item.get('title','')[:50]}）"
+
+    def _handle_bibtex(self, user_text: str) -> str:
+        aid = papers.extract_arxiv_id(user_text)
+        query = aid or ""
+        if not query:
+            idx = _cn_index_to_int(user_text)
+            if idx:
+                target = self._resolve_cached_paper(idx)
+                if target:
+                    query = target.get("arxiv_id") or papers.extract_arxiv_id(target.get("url", "")) or target.get("title", "")
+        if not query:
+            query = re.sub(r"(?:给|生成|查|获取|bibtex|引用格式|第\d+篇)", "", user_text, flags=re.I).strip()
+        if not query:
+            return "请指定论文，例如：`给第 2 篇 BibTeX` 或 `bibtex 2108.05877`。"
+        bib = scholar.fetch_bibtex(query)
+        if not bib:
+            return f"未能检索到「{query}」的 BibTeX，请确认 arXiv ID 或论文英文标题。"
+        return f"```bibtex\n{bib}\n```"
+
+    def _handle_compare_papers_by_ids(
+        self,
+        arxiv_ids: List[str],
+        user_text: str,
+        session_key: str = "dm",
+        bucket: str = "chat",
+        allow_pro: bool = True,
+    ) -> str:
+        docs: List[Dict[str, str]] = []
+        for aid in arxiv_ids[:3]:
+            meta, full_text, _ = papers.fetch_arxiv_fulltext(aid)
+            if meta or full_text:
+                docs.append({
+                    "title": meta["title"] if meta else aid,
+                    "url": meta["url"] if meta else f"https://arxiv.org/abs/{aid}",
+                    "pub_date": papers.format_paper_date(meta) if meta else "日期未知",
+                    "content": full_text or (meta.get("summary", "") if meta else ""),
+                })
+        if len(docs) < 2:
+            return "至少需要成功拉取 2 篇论文才能横向对比，请检查 arXiv ID 是否正确。"
+        reply = self.llm.compare_papers(docs, user_question=user_text, bucket=bucket, allow_pro=allow_pro)
+        self._add_turn(session_key, user_text, reply)
+        return reply
+
+    def _handle_compare_cached_indices(
+        self,
+        indices: List[int],
+        user_text: str,
+        session_key: str = "dm",
+        bucket: str = "chat",
+        allow_pro: bool = True,
+    ) -> str:
+        docs: List[Dict[str, str]] = []
+        for idx in indices[:3]:
+            target = self._resolve_cached_paper(idx)
+            if not target:
+                continue
+            aid = target.get("arxiv_id") or papers.extract_arxiv_id(target.get("url", ""))
+            if aid:
+                meta, full_text, _ = papers.fetch_arxiv_fulltext(aid)
+                docs.append({
+                    "title": (meta or target)["title"],
+                    "url": (meta or target)["url"],
+                    "pub_date": papers.format_paper_date(meta or target),
+                    "content": full_text or target.get("summary", ""),
+                })
+            else:
+                docs.append({
+                    "title": target["title"],
+                    "url": target["url"],
+                    "pub_date": papers.format_paper_date(target),
+                    "content": target.get("summary", ""),
+                })
+        if len(docs) < 2:
+            return "内存缓存中未找到足够的对应论文（可先发「跑一下今天论文」或直接贴 2 个 arXiv 链接一起对比）。"
+        reply = self.llm.compare_papers(docs, user_question=user_text, bucket=bucket, allow_pro=allow_pro)
+        self._add_turn(session_key, user_text, reply)
+        return reply
 
     def _handle_arxiv_fulltext(
         self,

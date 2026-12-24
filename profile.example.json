@@ -13,6 +13,32 @@
     "enabled": true,
     "provider": "openai"
   },
+  "notifiers": {
+    "enabled": ["dingtalk"]
+  },
+  "watches": {
+    "papers": [
+      "Attention Is All You Need",
+      "DeepSeek-R1"
+    ],
+    "authors": [],
+    "repos": [
+      "vllm-project/vllm",
+      "huggingface/transformers"
+    ],
+    "conferences": [
+      "NeurIPS",
+      "ICLR",
+      "ICML",
+      "CVPR",
+      "ACL"
+    ]
+  },
+  "weekly_report": {
+    "enabled": true,
+    "weekday": 6,
+    "time": "20:00"
+  },
   "models": {
     "fast": "gpt-4o-mini",
     "standard": "gpt-4o",

@@ -39,6 +39,9 @@ _KEYWORDS = _PROFILE.get("keywords") or {}
 _QUERIES = _PROFILE.get("queries") or {}
 _GROUP = _PROFILE.get("group_chat") or {}
 _WEB_SEARCH = _PROFILE.get("web_search") or {}
+_NOTIFIERS = _PROFILE.get("notifiers") or {}
+_WATCHES = _PROFILE.get("watches") or {}
+_WEEKLY = _PROFILE.get("weekly_report") or {}
 
 ACTIVE_PROFILE_NAME = PROFILE_FILE.name if PROFILE_FILE.exists() else PROFILE_EXAMPLE_FILE.name
 ASSISTANT_NAME = str(_PROFILE.get("assistant_name") or "KunResearch")
@@ -132,6 +135,25 @@ GROUP_GUEST_ALLOW_PRO = bool(_GROUP.get("guest_allow_pro", False))
 # --- General Web Search ---
 WEB_SEARCH_ENABLED = bool(_WEB_SEARCH.get("enabled", True))
 WEB_SEARCH_PROVIDER = str(_WEB_SEARCH.get("provider") or "openai").lower()  # "openai" (DDG fallback) | "duckduckgo"
+WEB_READER_MAX_CHARS = 28000
+
+# --- Pluggable Notifiers ---
+ENABLED_NOTIFIERS = list(_NOTIFIERS.get("enabled") or ["dingtalk"])
+
+# --- Scholar / Repo / Code / Conference Watches ---
+WATCHED_PAPERS = list(_WATCHES.get("papers") or [])
+WATCHED_AUTHORS = list(_WATCHES.get("authors") or [])
+WATCHED_REPOS = list(_WATCHES.get("repos") or [])
+WATCHED_CONFERENCES = list(_WATCHES.get("conferences") or ["CVPR", "ICCV", "NeurIPS", "ICLR", "ICML"])
+SCHOLAR_POLL_INTERVAL = 6 * 3600       # 6 hours (citations + authors)
+REPO_WATCH_POLL_INTERVAL = 4 * 3600    # 4 hours (releases + code-watch)
+DDL_CHECK_INTERVAL = 12 * 3600         # 12 hours (30d / 7d / 1d conference DDL alerts)
+DDL_REMIND_DAYS = (30, 7, 1)
+
+# --- Weekly Digest (Sunday 20:00 BJT by default; weekday 0=Mon .. 6=Sun) ---
+WEEKLY_REPORT_ENABLED = bool(_WEEKLY.get("enabled", True))
+WEEKLY_REPORT_WEEKDAY = int(_WEEKLY.get("weekday", 6))
+WEEKLY_REPORT_TIME = str(_WEEKLY.get("time") or "20:00")
 
 # --- User-Customizable Research Profile ---
 NEWS_SECTION_2_TITLE = str(_PROFILE.get("news_section_2_title") or "垂直领域重点进展")

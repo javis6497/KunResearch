@@ -10,7 +10,7 @@ from typing import Any, Callable, Dict, List, Optional
 import config
 from llm_service import LLMService, QuotaExceededError
 from proxy_net import EVENTS
-from sources import github_hot, news, papers, resets
+from sources import conferences, github_hot, news, papers, resets, scholar, watch
 from state_store import StateStore
 
 
@@ -160,6 +160,7 @@ class AlertEngine:
                 self.state.record_p1_push(count=len(to_send), now_ts=ts, now=dt)
                 for a in to_send:
                     self.state.mark_seen(a["fp"], a["kind"], a["title"], alerted=True, now_ts=ts)
+                    self.state.add_weekly_highlight(a["kind"], a["title"], a["url"], score=a.get("score", 8.5), now_ts=ts)
                 # Cache in memory so user can follow up immediately
                 self.memory_cache.setdefault("recent_alerts", [])
                 self.memory_cache["recent_alerts"] = (to_send + self.memory_cache["recent_alerts"])[:15]
@@ -211,7 +212,9 @@ class AlertEngine:
         fresh = [it for it in raw if not self.state.is_seen(it["fp"])]
         if not fresh:
             return {"sent": False, "reason": "no_new", "count": 0}
-        shortlisted = news.filter_news_candidates(fresh, min_local_score=4.5)
+        shortlisted = news.filter_news_candidates(
+            fresh, min_local_score=4.5, preferences=self.state.get_preferences()
+        )
         dropped = [it for it in fresh if it["fp"] not in {s["fp"] for s in shortlisted}]
         if dropped:
             self.state.mark_seen_bulk([(d["fp"], "news", d["title"], False) for d in dropped])
@@ -291,10 +294,11 @@ class AlertEngine:
         if not fresh:
             return {"sent": False, "reason": "no_new", "count": 0}
 
+        prefs = self.state.get_preferences()
         scored_local = []
         dropped = []
         for p in fresh:
-            lsc, lreasons = papers.local_paper_score(p)
+            lsc, lreasons = papers.local_paper_score(p, preferences=prefs)
             if lsc >= 4.0:
                 cp = dict(p)
                 cp["local_score"] = lsc
@@ -334,3 +338,69 @@ class AlertEngine:
             else:
                 self.state.mark_seen(p["fp"], "paper", p["title"], alerted=False)
         return self.emit_p1_batch(hits)
+
+    # --- v4 Track A Scanners: Scholar Radar, Repo/Code Watches, Conference DDLs ---
+    def check_scholar_alerts(self, items: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+        if self.state.get_toggle("alerts_paused", False):
+            return {"sent": False, "reason": "paused", "count": 0}
+        watches = self.state.get_watches()
+        wp = list(dict.fromkeys(list(config.WATCHED_PAPERS) + list(watches["papers"])))
+        wa = list(dict.fromkeys(list(config.WATCHED_AUTHORS) + list(watches["authors"])))
+        if not wp and not wa:
+            return {"sent": False, "reason": "no_watch_targets", "count": 0}
+
+        raw = items if items is not None else scholar.fetch_scholar_radar(wp, wa)
+        if not raw:
+            return {"sent": False, "reason": "empty", "count": 0}
+
+        if not self.state.is_baseline_initialized("scholar_initialized"):
+            self.state.mark_seen_bulk([(it["fp"], "paper", it["title"], False) for it in raw])
+            self.state.set_baseline_initialized("scholar_initialized", True)
+            EVENTS.info("scholar", f"引用/作者雷达基线已建立 ({len(raw)} 条)")
+            return {"sent": False, "reason": "baseline", "count": 0}
+
+        fresh = [it for it in raw if not self.state.is_seen(it["fp"])]
+        if not fresh:
+            return {"sent": False, "reason": "no_new", "count": 0}
+
+        hits: List[Dict[str, Any]] = []
+        for it in fresh[:5]:
+            hits.append({
+                "fp": it["fp"],
+                "kind": "paper",
+                "badge": f"引用/作者雷达",
+                "title": it["title"],
+                "score": 9.2,
+                "reason": it.get("radar_tag") or "命中关注基线/作者",
+                "summary": it.get("summary", "")[:180],
+                "pub_date": (it.get("published_at") or "日期未知")[:10],
+                "hint": "可发 arXiv 链接触发全文精读，或回复「给 BibTeX」。",
+                "url": it["url"],
+            })
+        return self.emit_p1_batch(hits)
+
+    def check_repo_and_code_watches(self) -> Dict[str, Any]:
+        if self.state.get_toggle("alerts_paused", False):
+            return {"sent": False, "reason": "paused", "count": 0}
+        hits = watch.check_watched_repos(self.state) + watch.check_paper_code_watches(self.state)
+        fresh = [h for h in hits if not self.state.is_seen(h["fp"])]
+        if not fresh:
+            return {"sent": False, "reason": "no_new", "count": 0}
+        return self.emit_p1_batch(fresh)
+
+    def check_conference_ddls(self) -> int:
+        if self.state.get_toggle("schedule_paused", False):
+            return 0
+        due = conferences.get_due_ddl_reminders(self.state)
+        if not due:
+            return 0
+        lines = ["## 📅 【顶会截稿提醒】"]
+        for d in due:
+            link_txt = f" | [官网]({d['link']})" if d.get("link") else ""
+            lines.append(
+                f"- **{d['name']}** 仅剩 **`{d['days_left']:.1f}` 天**（触发 `{d['threshold']}天` 预警）\n"
+                f"  - 北京时间截稿：`{d['deadline_bjt']}`{link_txt}"
+            )
+        ok = self.sender("\n".join(lines))
+        EVENTS.info("ddl", f"DDL reminder sent={ok} count={len(due)}")
+        return len(due) if ok else 0

@@ -40,11 +40,13 @@ class KunResearchScheduler:
         alerts: AlertEngine,
         sender: Callable[[str, str], bool],
         memory_cache: Dict[str, Any],
+        group_sender: Optional[Callable[[str, str, str], bool]] = None,
     ):
         self.state = state
         self.llm = llm
         self.alerts = alerts
         self.sender = sender
+        self.group_sender = group_sender
         self.memory_cache = memory_cache
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -54,6 +56,9 @@ class KunResearchScheduler:
             "hf_papers": 0.0,
             "arxiv": 0.0,
             "github": 0.0,
+            "scholar": 0.0,
+            "watch": 0.0,
+            "ddl": 0.0,
             "prune": 0.0,
         }
         self._last_poll_labels: Dict[str, str] = {k: "未执行" for k in self._last_poll}
@@ -78,7 +83,11 @@ class KunResearchScheduler:
             return "过去 24 小时内暂未抓取到最新的 AI 资讯。"
         alerted_titles = [it["title"] for it in items if self.state.is_alerted(it["fp"])]
         fresh_items = [it for it in items if not self.state.is_alerted(it["fp"])]
-        candidates = news.filter_news_candidates(fresh_items, min_local_score=2.5) or fresh_items[:15]
+        candidates = news.filter_news_candidates(
+            fresh_items, min_local_score=2.5, preferences=self.state.get_preferences()
+        ) or fresh_items[:15]
+        for it in candidates[:5]:
+            self.state.add_weekly_highlight("news", it["title"], it["url"], score=it.get("local_score", 6.0))
         try:
             md = self.llm.summarize_ai_news_report(candidates, alerted_titles)
         except QuotaExceededError:
@@ -107,13 +116,16 @@ class KunResearchScheduler:
 
         alerted_titles = [p["title"] for p in combined if self.state.is_alerted(p["fp"])]
         non_alerted = [p for p in combined if not self.state.is_alerted(p["fp"])]
+        prefs = self.state.get_preferences()
         for p in non_alerted:
-            p["_lscore"], p["_lreasons"] = papers.local_paper_score(p)
+            p["_lscore"], p["_lreasons"] = papers.local_paper_score(p, preferences=prefs)
             p["_in2y"] = 1 if papers.is_paper_within_days(p, config.PAPER_MAX_AGE_DAYS) else 0
             p["_pubdate"] = papers.format_paper_date(p)
         non_alerted.sort(key=lambda x: (x["_in2y"], x["_lscore"], x.get("published_at") or "", x.get("upvotes", 0)), reverse=True)
         selected = non_alerted[: config.PAPER_DAILY_TARGET]
         self.memory_cache["last_papers"] = selected
+        for p in selected[:4]:
+            self.state.add_weekly_highlight("paper", f"[{p['_pubdate']}] {p['title']}", p["url"], score=p["_lscore"])
 
         try:
             md = self.llm.summarize_paper_report(selected, alerted_titles)
@@ -146,7 +158,43 @@ class KunResearchScheduler:
                 raise RuntimeError("钉钉推送失败")
             self.state.set_last_run_date("last_github_report_date", today_bjt_str())
         self.memory_cache["last_github"] = (new_repos + active_old)[:12]
+        for r in new_repos[:3]:
+            self.state.add_weekly_highlight("github", f"{r['full_name']} (⭐{r['stars']})", r["url"], score=8.0)
         return md
+
+    def run_weekly_report(self, mark_complete: bool = False) -> str:
+        highlights = self.state.get_weekly_highlights(days=7)
+        if not highlights:
+            msg = "## KunResearch 每周趋势综述\n过去 7 天暂未积累足够的高光素材（随着每日汇报与 P1 快报运行，下周日将自动汇总）。"
+            if mark_complete:
+                self.state.set_last_run_date("last_weekly_report_date", today_bjt_str())
+            return msg
+        try:
+            md = self.llm.summarize_weekly_digest(highlights)
+        except QuotaExceededError:
+            md = "## KunResearch 每周趋势综述（LLM 额度已满，高光链接）\n" + "\n".join(
+                f"- [{h['kind']}] [{h['title']}]({h['url']})" for h in highlights[:15]
+            )
+        if mark_complete:
+            ok = self.sender(md, "KunResearch 每周趋势综述")
+            if not ok:
+                raise RuntimeError("周报推送失败")
+            self.state.set_last_run_date("last_weekly_report_date", today_bjt_str())
+            self.state.clear_weekly_highlights()
+        return md
+
+    def _fire_due_reminders(self, now_ts: float) -> None:
+        due = self.state.pop_due_reminders(now_ts=now_ts)
+        for rem in due:
+            now_s = datetime.now(config.TZ_CN).strftime("%Y-%m-%d %H:%M")
+            body = f"## ⏰ 定时提醒\n- **事项**：{rem['text']}\n- **触发时间**：{now_s} (UTC+8)"
+            gid = rem.get("group_id") or ""
+            sent = False
+            if gid and self.group_sender:
+                sent = self.group_sender(gid, body, "KunResearch 定时提醒")
+            if not sent:
+                sent = self.sender(body, "KunResearch 定时提醒")
+            EVENTS.info("remind", f"Fired reminder {rem.get('id')} sent={sent}")
 
     # --- Task execution with retry limit & single failure alert ---
     def _maybe_run_scheduled_task(
@@ -194,6 +242,9 @@ class KunResearchScheduler:
             now_ts = time.time()
             today = today_bjt_str(now_dt)
 
+            # Fire any due natural-language reminders immediately (30s precision)
+            self._fire_due_reminders(now_ts)
+
             # Flush any deferred quiet-hours / cooldown P1 alerts
             self.alerts.flush_deferred_p1(now_ts=now_ts, now=now_dt)
 
@@ -216,6 +267,12 @@ class KunResearchScheduler:
                 config.GITHUB_REPORT_TIME, self.run_github_report, now_dt,
                 due_override=gh_due,
             )
+
+            if config.WEEKLY_REPORT_ENABLED and now_dt.weekday() == config.WEEKLY_REPORT_WEEKDAY:
+                self._maybe_run_scheduled_task(
+                    "weekly_report", "每周趋势综述", "last_weekly_report_date",
+                    config.WEEKLY_REPORT_TIME, self.run_weekly_report, now_dt,
+                )
 
             # Track A async polling loops (run sequentially inside worker tick to stay ultra lightweight)
             if now_ts - self._last_poll["resets"] >= config.RESET_POLL_INTERVAL:
@@ -257,6 +314,27 @@ class KunResearchScheduler:
                     self.alerts.check_github_alerts()
                 except Exception as e:
                     EVENTS.error("poll", f"github err: {type(e).__name__}")
+
+            if now_ts - self._last_poll["scholar"] >= config.SCHOLAR_POLL_INTERVAL:
+                self._stamp_poll("scholar")
+                try:
+                    self.alerts.check_scholar_alerts()
+                except Exception as e:
+                    EVENTS.error("poll", f"scholar err: {type(e).__name__}")
+
+            if now_ts - self._last_poll["watch"] >= config.REPO_WATCH_POLL_INTERVAL:
+                self._stamp_poll("watch")
+                try:
+                    self.alerts.check_repo_and_code_watches()
+                except Exception as e:
+                    EVENTS.error("poll", f"watch err: {type(e).__name__}")
+
+            if now_ts - self._last_poll["ddl"] >= config.DDL_CHECK_INTERVAL:
+                self._stamp_poll("ddl")
+                try:
+                    self.alerts.check_conference_ddls()
+                except Exception as e:
+                    EVENTS.error("poll", f"ddl err: {type(e).__name__}")
 
             if now_ts - self._last_poll["prune"] >= 6 * 3600:
                 self._stamp_poll("prune")

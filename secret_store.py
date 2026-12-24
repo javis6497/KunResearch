@@ -19,7 +19,16 @@ REQUIRED_KEYS = (
     "DINGTALK_ROBOT_CODE",
     "DINGTALK_USER_ID",
 )
-OPTIONAL_KEYS = ("GITHUB_TOKEN",)
+OPTIONAL_KEYS = (
+    "GITHUB_TOKEN",
+    "OPENALEX_API_KEY",
+    "FEISHU_WEBHOOK_URL",
+    "FEISHU_WEBHOOK_SECRET",
+    "WECOM_WEBHOOK_URL",
+    "TELEGRAM_BOT_TOKEN",
+    "TELEGRAM_CHAT_ID",
+    "DISCORD_WEBHOOK_URL",
+)
 ALL_KEYS = REQUIRED_KEYS + OPTIONAL_KEYS
 
 KEY_LABELS = {
@@ -29,6 +38,13 @@ KEY_LABELS = {
     "DINGTALK_ROBOT_CODE": "DingTalk RobotCode",
     "DINGTALK_USER_ID": "DingTalk USER_ID (staffId)",
     "GITHUB_TOKEN": "GitHub Read-Only Token (optional, Enter to skip)",
+    "OPENALEX_API_KEY": "OpenAlex API Key (optional, Enter to skip)",
+    "FEISHU_WEBHOOK_URL": "Feishu Bot Webhook URL (optional, Enter to skip)",
+    "FEISHU_WEBHOOK_SECRET": "Feishu Bot Sign Secret (optional, Enter to skip)",
+    "WECOM_WEBHOOK_URL": "WeCom Bot Webhook URL (optional, Enter to skip)",
+    "TELEGRAM_BOT_TOKEN": "Telegram Bot Token (optional, Enter to skip)",
+    "TELEGRAM_CHAT_ID": "Telegram Chat ID (optional, Enter to skip)",
+    "DISCORD_WEBHOOK_URL": "Discord Webhook URL (optional, Enter to skip)",
 }
 
 

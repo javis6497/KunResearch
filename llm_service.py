@@ -209,11 +209,21 @@ class LLMService:
             "confidence": float(parsed.get("confidence") or 0.0),
         }
 
+    def _pref_hint(self) -> str:
+        prefs = self.state.get_preferences()
+        parts = []
+        if prefs["boost"]:
+            parts.append("用户近期明确偏好：" + ", ".join(list(prefs["boost"].keys())[:10]))
+        if prefs["mute"]:
+            parts.append("用户明确不感兴趣/希望少推：" + ", ".join(list(prefs["mute"].keys())[:10]))
+        return ("\n" + "；".join(parts) + "\n") if parts else ""
+
     def score_news_item(self, item: Dict[str, Any]) -> Dict[str, Any]:
         prompt = (
             "评估这条 AI 资讯是否值得**立刻打断用户推送即时快讯**（0-10 分）。\n"
-            "高分(>=8.5)：重磅新模型/权重开源/重大定价或 API 变更/里程碑级语音·数字人·具身进展。\n"
-            "低分(<7)：常规评论、二手搬运、旧闻回顾、小更新、营销软文。\n"
+            "高分(>=8.5)：重磅新模型/权重开源/重大定价或 API 变更/里程碑级垂直领域突破。\n"
+            "低分(<7)：常规评论、二手搬运、旧闻回顾、小更新、营销软文。"
+            f"{self._pref_hint()}\n"
             "严格返回 JSON：\n"
             '{"score": 0.0-10.0, "why_now": "一句话为何值得立刻看(<=50字)", "bullets": ["要点1", "要点2"]}\n\n'
             f"来源: {item.get('source')}\n时间: {item.get('published_at')}\n"
@@ -260,7 +270,8 @@ class LLMService:
         pub_date = (paper.get("published_at") or "")[:10] or "日期未知"
         prompt = (
             f"用户课题：{config.RESEARCH_SUMMARY}。\n"
-            f"关注基线：{_build_baselines_str()}。\n"
+            f"关注基线：{_build_baselines_str()}。"
+            f"{self._pref_hint()}\n"
             "评估该论文是否值得**立刻打断推送（>=9.0 才推；超过 2 年的老论文不得超过 7 分）**（0-10 分）。\n"
             "严格返回 JSON：\n"
             '{"score": 0.0-10.0, "match_reason": "为何与课题高度契合(<=60字)", "core_contribution": "核心贡献(<=120字)"}\n\n'
@@ -397,12 +408,17 @@ class LLMService:
                 f"{i+1}. [发表时间: {(r.get('published_at') or '')[:10] or '日期未知'}] {r['title']}\n   摘要:{r['summary'][:360]}\n   {r['url']}"
                 for i, r in enumerate(results)
             ]
+        elif kind == "openreview":
+            lines = [
+                f"{i+1}. [发表/提交: {r.get('published_at','日期未知')} | {r.get('venue','OpenReview')}] {r['title']}\n   摘要:{r['summary'][:360]}\n   {r['url']}"
+                for i, r in enumerate(results)
+            ]
         else:
             lines = [
                 f"{i+1}. [{(r.get('published_bjt') or (r.get('published_at') or '')[:16])}] {r['title']} ({r.get('source','')})\n   {r['summary'][:200]}\n   {r['url']}"
                 for i, r in enumerate(results)
             ]
-        extra_note = "每篇论文**必须写明发表时间（`YYYY-MM-DD`）**，并优先突出近 2 年新发表的工作。" if kind == "arxiv" else "每条附上发布时间。"
+        extra_note = "每篇论文**必须写明发表时间（`YYYY-MM-DD`）**，并优先突出近 2 年新发表的工作。" if kind in ("arxiv", "openreview") else "每条附上发布时间。"
         prompt = (
             f"用户需求：{user_query}\n请将下面实时检索到的 {kind} 结果整理为清晰的中文编号清单（保留编号 `1, 2, 3...` 方便继续追问，{extra_note} 并附链接与一句话价值点评）：\n\n"
             + "\n\n".join(lines)
@@ -575,3 +591,141 @@ class LLMService:
             tier="standard" if bucket == "chat" else "fast",
             max_tokens=1400,
         )
+
+    # --- v4 Features: Multi-Paper Comparison, Peer Review, Webpage/YT Summary, Weekly Digest, NL Reminder Parser ---
+    def compare_papers(
+        self,
+        paper_docs: List[Dict[str, str]],
+        user_question: str = "",
+        bucket: str = "chat",
+        allow_pro: bool = True,
+    ) -> str:
+        blocks = []
+        for i, p in enumerate(paper_docs[:4], 1):
+            blocks.append(
+                f"### 论文 {i}: {p['title']}\n"
+                f"- 发表时间: {p.get('pub_date', '日期未知')} | 链接: {p['url']}\n"
+                f"- 正文/摘要:\n{p['content'][:12000]}"
+            )
+        prompt = (
+            "请对以下论文做**顶会审稿级横向对比**（中文 Markdown）：\n"
+            "1. 先给一张清晰的 **Markdown 对比表格**（维度：发表时间、核心问题、输入模态/表征、关键方法/损失、仿真器或实验基准、开源情况、主要优缺点）；\n"
+            "2. 深入剖析它们之间的**本质技术差异、演进脉络与互补性**；\n"
+            f"3. 结合用户课题「{config.RESEARCH_SUMMARY}」，给出选型与融合建议。\n"
+            + (f"用户额外追问：{user_question}\n" if user_question else "")
+            + "\n\n" + "\n\n".join(blocks)
+        )
+        return self._chat_completion(
+            [{"role": "system", "content": _build_chat_system_prompt()}, {"role": "user", "content": prompt}],
+            bucket=bucket,
+            tier="pro" if allow_pro else "standard",
+            temperature=0.2,
+            max_tokens=2600,
+        )
+
+    def peer_review_draft(self, draft_text: str, bucket: str = "chat", allow_pro: bool = True) -> str:
+        prompt = (
+            "你是一位严格且有建设性的顶会（CVPR/ICCV/RSS/CoRL/NeurIPS）资深 Area Chair + 审稿人。\n"
+            "请对用户提交的论文草稿（Abstract / Method / Intro 片段）进行模拟审稿（中文 Markdown）：\n"
+            "1. **Summary（一句话概括）**\n"
+            "2. **Strengths（亮点，2–3 条）**\n"
+            "3. **Weaknesses & 逻辑漏洞（尖锐但具体，3–5 条）**\n"
+            "4. **预判 Rebuttal 必考问题（3 个审稿人最可能追问的问题 + 建议回应思路）**\n"
+            "5. **可落地修改建议与评分预估（1–10 分）**\n\n"
+            f"--- 待审草稿 ---\n{draft_text[:14000]}"
+        )
+        return self._chat_completion(
+            [{"role": "system", "content": _build_chat_system_prompt()}, {"role": "user", "content": prompt}],
+            bucket=bucket,
+            tier="pro" if allow_pro else "standard",
+            temperature=0.2,
+            max_tokens=2200,
+        )
+
+    def summarize_web_content(
+        self,
+        kind: str,
+        title: str,
+        url: str,
+        content: str,
+        user_question: str = "",
+        bucket: str = "chat",
+    ) -> str:
+        label = "YouTube 视频字幕" if kind == "youtube" else "网页/技术博客正文"
+        ts_hint = "请按主题分段总结要点，并在关键观点旁保留原视频 `[MM:SS]` 时间戳。" if kind == "youtube" else "请提炼核心结论、技术细节、亮点与局限。"
+        prompt = (
+            f"内容类型：{label}（纯内存读取，未落盘）\n标题：{title}\n链接：{url}\n"
+            + (f"用户关注点：{user_question}\n" if user_question else "")
+            + f"{ts_hint}\n\n--- 原文内容 ---\n{content[: config.WEB_READER_MAX_CHARS]}"
+        )
+        return self._chat_completion(
+            [{"role": "system", "content": _build_chat_system_prompt()}, {"role": "user", "content": prompt}],
+            bucket=bucket,
+            tier="standard" if bucket == "chat" else "fast",
+            max_tokens=1800,
+        )
+
+    def summarize_weekly_digest(self, highlights: List[Dict[str, Any]]) -> str:
+        lines = [
+            f"- [{h.get('kind','')}] (score={h.get('score',0)}) {h.get('title','')} | {h.get('url','')}"
+            for h in highlights[:40]
+        ]
+        prompt = (
+            "请基于过去 7 天收集到的高价值热点、论文与开源项目，撰写一份 **KunResearch 每周趋势综述**（中文 Markdown，控制在 2000 字内）：\n"
+            "1. **本周 3 大核心技术风向**（提炼跨事件/跨论文的共同趋势，不要只做流水账）\n"
+            f"2. **本周必读 Top 3 论文**（结合「{config.RESEARCH_SUMMARY}」说明为何值得精读，附链接）\n"
+            "3. **本周最值得关注的开源项目 / 工具更新**（附链接）\n"
+            "4. **下周关注建议**（1–2 句）\n\n"
+            "--- 本周高光素材 ---\n" + "\n".join(lines)
+        )
+        return self._chat_completion(
+            [{"role": "system", "content": _build_chat_system_prompt()}, {"role": "user", "content": prompt}],
+            bucket="report",
+            tier="standard",
+            max_tokens=2000,
+        )
+
+    def parse_reminder_nl(self, user_text: str, now_bjt: datetime, bucket: str = "chat") -> Optional[Dict[str, Any]]:
+        """Parse natural language reminder into due_iso (UTC+8) and reminder text."""
+        now_s = now_bjt.strftime("%Y-%m-%d %H:%M:%S")
+        wd = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")[now_bjt.weekday()]
+        prompt = (
+            f"当前北京时间：{now_s}（{wd}，UTC+8）。\n"
+            "把用户的提醒请求解析为严格 JSON（北京时间）：\n"
+            '{"ok": true/false, "due_bjt": "YYYY-MM-DD HH:MM", "text": "提醒事项内容(<=80字)"}\n'
+            "如果无法确定明确时间，设 ok=false。\n\n"
+            f"用户消息：{user_text}"
+        )
+        txt = self._chat_completion(
+            [{"role": "system", "content": "你是精准的中文时间解析器，只输出合法 JSON。"}, {"role": "user", "content": prompt}],
+            bucket=bucket,
+            tier="fast",
+            temperature=0.0,
+            max_tokens=180,
+        )
+        parsed = _extract_json_obj(txt) or {}
+        if not parsed.get("ok") or not parsed.get("due_bjt"):
+            return None
+        try:
+            dt = datetime.strptime(str(parsed["due_bjt"]).strip()[:16], "%Y-%m-%d %H:%M").replace(tzinfo=config.TZ_CN)
+            return {"due_ts": dt.timestamp(), "due_bjt": dt.strftime("%Y-%m-%d %H:%M"), "text": str(parsed.get("text") or user_text).strip()[:160]}
+        except ValueError:
+            return None
+
+    def extract_preference_terms(self, title: str, summary: str = "") -> List[str]:
+        """Extract 2-4 concise topic keywords from an item for feedback preference tuning."""
+        prompt = (
+            "从下面标题/摘要中提取 2–4 个最核心的英文或中文技术主题词（短词，不要泛词如 AI/model/paper），返回 JSON：\n"
+            '{"terms": ["term1", "term2"]}\n\n'
+            f"标题: {title}\n摘要: {summary[:300]}"
+        )
+        txt = self._chat_completion(
+            [{"role": "system", "content": "你是关键词提取器，只输出合法 JSON。"}, {"role": "user", "content": prompt}],
+            bucket="chat",
+            tier="fast",
+            temperature=0.0,
+            max_tokens=120,
+        )
+        parsed = _extract_json_obj(txt) or {}
+        terms = parsed.get("terms") or []
+        return [str(t).strip() for t in terms if str(t).strip()][:4]

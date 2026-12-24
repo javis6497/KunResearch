@@ -203,8 +203,12 @@ def search_arxiv(query: str, max_results: int = 6, prefer_recent_days: int = con
     return chosen[:max_results]
 
 
-def local_paper_score(paper: Dict[str, Any], now: Optional[datetime] = None) -> Tuple[float, List[str]]:
-    """Zero-cost keyword relevance + recency score favoring fresh S-tier papers (last 2 years)."""
+def local_paper_score(
+    paper: Dict[str, Any],
+    now: Optional[datetime] = None,
+    preferences: Optional[Dict[str, Dict[str, float]]] = None,
+) -> Tuple[float, List[str]]:
+    """Zero-cost keyword relevance + recency + feedback score favoring fresh S-tier papers (last 2 years)."""
     blob = f"{paper.get('title', '')} {paper.get('summary', '')}".lower()
     score = 0.0
     reasons: List[str] = []
@@ -245,6 +249,18 @@ def local_paper_score(paper: Dict[str, Any], now: Optional[datetime] = None) -> 
         elif age > config.PAPER_MAX_AGE_DAYS:
             score -= 3.0
             reasons.append("超2年")
+
+    if preferences:
+        boost_map = preferences.get("boost") or {}
+        mute_map = preferences.get("mute") or {}
+        b_add = sum(float(w) * 0.8 for term, w in boost_map.items() if term in blob)
+        m_sub = sum(float(w) * 1.2 for term, w in mute_map.items() if term in blob)
+        if b_add > 0:
+            score += min(2.5, b_add)
+            reasons.append("偏好加权")
+        if m_sub > 0:
+            score -= min(4.0, m_sub)
+            reasons.append("偏好降权")
 
     return round(max(0.0, min(10.0, score)), 2), reasons
 

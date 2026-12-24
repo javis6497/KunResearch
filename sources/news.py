@@ -162,8 +162,12 @@ def search_news(query: str, max_results: int = 8) -> List[Dict[str, Any]]:
     return fetch_google_news_rss(q, max_items=max_results, lang=lang)
 
 
-def local_news_score(item: Dict[str, Any], cross_source_counts: Counter) -> Tuple[float, List[str]]:
-    """Zero-cost local hard filter before invoking FAST_MODEL."""
+def local_news_score(
+    item: Dict[str, Any],
+    cross_source_counts: Counter,
+    preferences: Optional[Dict[str, Dict[str, float]]] = None,
+) -> Tuple[float, List[str]]:
+    """Zero-cost local hard filter before invoking FAST_MODEL (incorporating user feedback preferences)."""
     title = item.get("title", "").lower()
     summary = item.get("summary", "").lower()
     source = item.get("source", "").lower()
@@ -197,7 +201,19 @@ def local_news_score(item: Dict[str, Any], cross_source_counts: Counter) -> Tupl
         score += 1.5
         reasons.append("多源提及")
 
-    return round(score, 2), reasons
+    if preferences:
+        boost_map = preferences.get("boost") or {}
+        mute_map = preferences.get("mute") or {}
+        b_add = sum(float(w) * 0.8 for term, w in boost_map.items() if term in blob)
+        m_sub = sum(float(w) * 1.2 for term, w in mute_map.items() if term in blob)
+        if b_add > 0:
+            score += min(2.5, b_add)
+            reasons.append("偏好加权")
+        if m_sub > 0:
+            score -= min(4.0, m_sub)
+            reasons.append("偏好降权")
+
+    return round(max(0.0, score), 2), reasons
 
 
 def _event_signature_tokens(title: str) -> List[str]:
@@ -206,14 +222,18 @@ def _event_signature_tokens(title: str) -> List[str]:
     return [w for w in words if w not in stop][:4]
 
 
-def filter_news_candidates(items: List[Dict[str, Any]], min_local_score: float = 4.0) -> List[Dict[str, Any]]:
+def filter_news_candidates(
+    items: List[Dict[str, Any]],
+    min_local_score: float = 4.0,
+    preferences: Optional[Dict[str, Dict[str, float]]] = None,
+) -> List[Dict[str, Any]]:
     tok_counts: Counter = Counter()
     for it in items:
         for tok in set(_event_signature_tokens(it.get("title", ""))):
             tok_counts[tok] += 1
     passed = []
     for it in items:
-        sc, reasons = local_news_score(it, tok_counts)
+        sc, reasons = local_news_score(it, tok_counts, preferences=preferences)
         if sc >= min_local_score:
             copied = dict(it)
             copied["local_score"] = sc

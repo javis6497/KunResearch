@@ -378,6 +378,84 @@ class TestKunResearchSmoke(unittest.TestCase):
         router.handle_message("解绑群推送", is_admin=True)
         self.assertEqual(self.state.get_push_target()["group_id"], "")
 
+    def test_v4_feedback_preferences_tuning(self) -> None:
+        from datetime import timezone
+        now = datetime(2026, 12, 24, 10, 0, tzinfo=timezone.utc)
+        self.state.adjust_preference(["diffusion"], positive=True, delta=2.0)
+        self.state.adjust_preference(["crypto"], positive=False, delta=2.5)
+        prefs = StateStore(self.state_path).get_preferences()
+        p_good = {"title": "New diffusion policy", "summary": "robot", "published_at": now.isoformat()}
+        p_bad = {"title": "New crypto policy", "summary": "robot", "published_at": now.isoformat()}
+        sc_good, r_good = papers.local_paper_score(p_good, now=now, preferences=prefs)
+        sc_bad, r_bad = papers.local_paper_score(p_bad, now=now, preferences=prefs)
+        self.assertGreater(sc_good, sc_bad)
+        self.assertIn("偏好加权", r_good)
+        self.assertIn("偏好降权", r_bad)
+
+    def test_v4_reminders_and_parser(self) -> None:
+        from dingtalk_bot import _parse_reminder_rule
+        now_bjt = datetime(2026, 12, 24, 14, 0, tzinfo=config.TZ_CN)
+        p1 = _parse_reminder_rule("2小时后提醒我看GPU训练", now_bjt)
+        self.assertIsNotNone(p1)
+        self.assertEqual(p1["due_bjt"], "2026-12-24 16:00")
+        self.assertEqual(p1["text"], "看GPU训练")
+
+        p2 = _parse_reminder_rule("明天下午3点半提醒我组会", now_bjt)
+        self.assertIsNotNone(p2)
+        self.assertEqual(p2["due_bjt"], "2026-12-25 15:30")
+
+        rem = self.state.add_reminder(now_bjt.timestamp() + 60, "test rem", group_id="cid_x")
+        self.assertEqual(len(self.state.list_reminders()), 1)
+        self.assertEqual(self.state.pop_due_reminders(now_ts=now_bjt.timestamp() + 10), [])
+        fired = self.state.pop_due_reminders(now_ts=now_bjt.timestamp() + 120)
+        self.assertEqual(len(fired), 1)
+        self.assertEqual(fired[0]["id"], rem["id"])
+        self.assertEqual(self.state.list_reminders(), [])
+
+    def test_v4_ddl_reminders_and_weekly_highlights(self) -> None:
+        from sources import conferences
+        fake_ddls = [
+            {"name": "CVPR 2027", "days_left": 6.5, "deadline_bjt": "2026-12-31 19:59", "place": "Seattle", "link": "https://cvpr.thecvf.com"},
+            {"name": "ICML 2027", "days_left": 45.0, "deadline_bjt": "2027-02-07 19:59", "place": "Vienna", "link": "https://icml.cc"},
+        ]
+        due1 = conferences.get_due_ddl_reminders(self.state, ddls=fake_ddls)
+        self.assertEqual(len(due1), 1)
+        self.assertEqual(due1[0]["threshold"], 7)
+        # Deduped on 2nd call
+        due2 = conferences.get_due_ddl_reminders(self.state, ddls=fake_ddls)
+        self.assertEqual(due2, [])
+
+        # Weekly highlights storage & clear
+        self.state.add_weekly_highlight("paper", "Paper A", "https://arxiv.org/abs/2612.00001", score=9.2)
+        self.state.add_weekly_highlight("paper", "Paper A dup", "https://arxiv.org/abs/2612.00001", score=9.2)
+        self.assertEqual(len(self.state.get_weekly_highlights()), 1)
+        self.state.clear_weekly_highlights()
+        self.assertEqual(len(self.state.get_weekly_highlights()), 0)
+
+    def test_v4_multi_notifier_and_web_reader_extractors(self) -> None:
+        from notifiers import BaseNotifier, MultiNotifier
+        from sources import web_reader
+        from dingtalk_bot import _cn_indices_to_ints
+
+        sent_a, sent_b = [], []
+        class FakeN(BaseNotifier):
+            def __init__(self, n, bucket):
+                self.name = n
+                self._b = bucket
+            def send(self, markdown_text, title="KunResearch"):
+                self._b.append((title, markdown_text))
+                return True
+
+        mn = MultiNotifier([FakeN("dingtalk", sent_a), FakeN("feishu", sent_b)])
+        self.assertTrue(mn.send("hello world", "Test"))
+        self.assertEqual(len(sent_a), 1)
+        self.assertEqual(len(sent_b), 1)
+
+        self.assertEqual(web_reader.extract_youtube_id("看看这个 https://youtu.be/dQw4w9WgXcQ?t=10"), "dQw4w9WgXcQ")
+        self.assertIsNone(web_reader.extract_general_url("https://arxiv.org/abs/2108.05877"))
+        self.assertEqual(web_reader.extract_general_url("总结 https://openai.com/index/hello/"), "https://openai.com/index/hello/")
+        self.assertEqual(_cn_indices_to_ints("对比第 1 篇和第 3 篇"), [1, 3])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

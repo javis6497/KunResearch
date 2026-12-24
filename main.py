@@ -11,6 +11,7 @@ import config
 from alert_engine import AlertEngine
 from dingtalk_bot import ConversationRouter, DingTalkSender, run_stream_forever
 from llm_service import LLMService
+from notifiers import build_multi_notifier
 from proxy_net import EVENTS, clear_process_proxy_env_for_dingtalk
 from scheduler import KunResearchScheduler
 from secret_store import missing_required_keys
@@ -64,20 +65,22 @@ def main() -> int:
     state = StateStore()
     llm = LLMService(state)
     sender = DingTalkSender()
+    notifier = build_multi_notifier(dingtalk_sender=sender, state=state)
     memory_cache: Dict[str, Any] = {}
 
     alerts = AlertEngine(
         state=state,
         llm=llm,
-        sender=lambda md: sender.send_push(md, "KunResearch 速报", state=state),
+        sender=lambda md: notifier.send(md, "KunResearch 速报"),
         memory_cache=memory_cache,
     )
     scheduler = KunResearchScheduler(
         state=state,
         llm=llm,
         alerts=alerts,
-        sender=lambda md, title: sender.send_push(md, title, state=state),
+        sender=lambda md, title: notifier.send(md, title),
         memory_cache=memory_cache,
+        group_sender=lambda gid, md, title: sender.send_group_markdown(gid, md, title=title),
     )
     router = ConversationRouter(
         state=state,
@@ -88,8 +91,10 @@ def main() -> int:
             "ai": scheduler.run_ai_report,
             "papers": scheduler.run_paper_report,
             "github": scheduler.run_github_report,
+            "weekly": scheduler.run_weekly_report,
         },
         poll_timestamps_fn=scheduler.get_poll_timestamps,
+        notifier_names=notifier.names,
     )
 
     scheduler.start()
