@@ -6,7 +6,7 @@ import io
 import re
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote
 
@@ -97,10 +97,57 @@ def _parse_arxiv_feed(xml_text: str) -> List[Dict[str, Any]]:
     return papers
 
 
-def fetch_arxiv_papers(max_per_query: int = 8, use_cache_headers: bool = True) -> List[Dict[str, Any]]:
-    """Fetch recent S/A-tier papers across configured query groups."""
+def parse_paper_datetime(raw_str: str) -> Optional[datetime]:
+    s = (raw_str or "").strip()
+    if not s:
+        return None
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        pass
+    m = re.search(r"(\d{4}-\d{2}-\d{2})", s)
+    if m:
+        try:
+            return datetime.strptime(m.group(1), "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        except Exception:
+            return None
+    return None
+
+
+def paper_age_days(paper: Dict[str, Any], now: Optional[datetime] = None) -> Optional[float]:
+    dt = parse_paper_datetime(paper.get("published_at") or paper.get("updated_at") or "")
+    if dt is None:
+        return None
+    cur = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    return (cur - dt).total_seconds() / 86400.0
+
+
+def format_paper_date(paper: Dict[str, Any]) -> str:
+    dt = parse_paper_datetime(paper.get("published_at") or paper.get("updated_at") or "")
+    if dt is None:
+        return "日期未知"
+    return dt.strftime("%Y-%m-%d")
+
+
+def is_paper_within_days(paper: Dict[str, Any], max_days: int = config.PAPER_MAX_AGE_DAYS, now: Optional[datetime] = None) -> bool:
+    age = paper_age_days(paper, now=now)
+    if age is None:
+        return True  # keep undated HF items rather than silently dropping
+    return age <= max_days
+
+
+def fetch_arxiv_papers(
+    max_per_query: int = 8,
+    use_cache_headers: bool = True,
+    max_age_days: int = config.PAPER_MAX_AGE_DAYS,
+) -> List[Dict[str, Any]]:
+    """Fetch recent S/A-tier papers across configured query groups, keeping papers within max_age_days."""
     results: List[Dict[str, Any]] = []
     seen_fp = set()
+    now_utc = datetime.now(timezone.utc)
     for q in config.ARXIV_QUERIES:
         url = (
             f"{ARXIV_API_URL}?search_query={quote(q)}"
@@ -128,40 +175,48 @@ def fetch_arxiv_papers(max_per_query: int = 8, use_cache_headers: bool = True) -
             for p in _parse_arxiv_feed(r.text):
                 if p["fp"] in seen_fp:
                     continue
+                if max_age_days and not is_paper_within_days(p, max_days=max_age_days, now=now_utc):
+                    continue
                 seen_fp.add(p["fp"])
                 results.append(p)
         except Exception as e:
             EVENTS.warn("arxiv", f"Fetch err: {type(e).__name__}")
+    results.sort(key=lambda x: x.get("published_at") or "", reverse=True)
     return results
 
 
-def search_arxiv(query: str, max_results: int = 6) -> List[Dict[str, Any]]:
-    """On-demand live arXiv search."""
+def search_arxiv(query: str, max_results: int = 6, prefer_recent_days: int = config.PAPER_MAX_AGE_DAYS) -> List[Dict[str, Any]]:
+    """On-demand live arXiv search prioritizing papers published within the last 2 years."""
     q = f"all:{query}" if "all:" not in query and "ti:" not in query else query
+    # Fetch slightly more sorted by submittedDate so recent 2-year papers surface first
     url = (
         f"{ARXIV_API_URL}?search_query={quote(q)}"
-        f"&sortBy=relevance&sortOrder=descending&max_results={min(max_results, 15)}"
+        f"&sortBy=submittedDate&sortOrder=descending&max_results={min(max(max_results * 2, 12), 20)}"
     )
     r = _arxiv_throttled_get(url)
     if r.status_code != 200:
         raise RuntimeError(f"arXiv HTTP {r.status_code}")
-    return _parse_arxiv_feed(r.text)
+    all_hits = _parse_arxiv_feed(r.text)
+    now_utc = datetime.now(timezone.utc)
+    recent = [p for p in all_hits if is_paper_within_days(p, max_days=prefer_recent_days, now=now_utc)]
+    chosen = recent if recent else all_hits
+    return chosen[:max_results]
 
 
-def local_paper_score(paper: Dict[str, Any]) -> Tuple[float, List[str]]:
-    """Zero-cost keyword relevance score favoring S-tier hand/retargeting/sim directions."""
+def local_paper_score(paper: Dict[str, Any], now: Optional[datetime] = None) -> Tuple[float, List[str]]:
+    """Zero-cost keyword relevance + recency score favoring fresh S-tier papers (last 2 years)."""
     blob = f"{paper.get('title', '')} {paper.get('summary', '')}".lower()
     score = 0.0
     reasons: List[str] = []
 
     s_hits = [k for k in config.S_TIER_KEYWORDS if k in blob]
     if s_hits:
-        score += min(7.0, 2.5 + 1.5 * len(s_hits))
+        score += min(6.5, 2.5 + 1.3 * len(s_hits))
         reasons.append(f"S级:{','.join(s_hits[:3])}")
 
     a_hits = [k for k in config.A_TIER_KEYWORDS if k in blob]
     if a_hits:
-        score += min(3.0, 1.0 + 0.6 * len(a_hits))
+        score += min(2.5, 1.0 + 0.5 * len(a_hits))
         reasons.append(f"A级:{','.join(a_hits[:2])}")
 
     if any(k in blob for k in ("github.com", "code is available", "open-source", "open source", "project page", "dataset")):
@@ -170,12 +225,28 @@ def local_paper_score(paper: Dict[str, Any]) -> Tuple[float, List[str]]:
 
     upvotes = int(paper.get("upvotes") or 0)
     if upvotes >= 30:
-        score += 1.5
+        score += 1.2
         reasons.append(f"HF高热▲{upvotes}")
     elif upvotes >= 10:
-        score += 0.8
+        score += 0.6
 
-    return round(min(10.0, score), 2), reasons
+    # Recency boost / stale penalty (prefer last 2 years, especially newly published!)
+    age = paper_age_days(paper, now=now)
+    if age is not None:
+        if age <= 7:
+            score += 2.0
+            reasons.append("本周新发")
+        elif age <= 30:
+            score += 1.2
+            reasons.append("近1月新发")
+        elif age <= 180:
+            score += 0.6
+            reasons.append("近半年")
+        elif age > config.PAPER_MAX_AGE_DAYS:
+            score -= 3.0
+            reasons.append("超2年")
+
+    return round(max(0.0, min(10.0, score)), 2), reasons
 
 
 def fetch_arxiv_metadata(arxiv_id: str) -> Optional[Dict[str, Any]]:

@@ -68,17 +68,22 @@ class KunResearchScheduler:
 
     # --- Track B report builders (shared by scheduler & manual triggers) ---
     def run_ai_report(self, mark_complete: bool = False) -> str:
-        items = news.fetch_ai_news_candidates(max_per_query=10)
+        items = [it for it in news.fetch_ai_news_candidates(max_per_query=12) if news.is_within_hours(it, config.NEWS_MAX_AGE_HOURS)]
         if not items:
-            raise RuntimeError("未获取到任何 AI 资讯候选（请检查代理或 RSS）")
+            if mark_complete:
+                md = "## AI 资讯日报\n过去 24 小时内暂未抓取到符合条件的最新 AI 资讯。"
+                if self.sender(md, "AI 资讯日报"):
+                    self.state.set_last_run_date("last_ai_report_date", today_bjt_str())
+                return md
+            return "过去 24 小时内暂未抓取到最新的 AI 资讯。"
         alerted_titles = [it["title"] for it in items if self.state.is_alerted(it["fp"])]
         fresh_items = [it for it in items if not self.state.is_alerted(it["fp"])]
         candidates = news.filter_news_candidates(fresh_items, min_local_score=2.5) or fresh_items[:15]
         try:
             md = self.llm.summarize_ai_news_report(candidates, alerted_titles)
         except QuotaExceededError:
-            md = "## AI 资讯日报（LLM 额度已满，原始链接）\n" + "\n".join(
-                f"- [{it['title']}]({it['url']})（{it['source']}）" for it in candidates[:12]
+            md = "## AI 资讯日报（近 24h，LLM 额度已满，原始链接）\n" + "\n".join(
+                f"- [{it['title']}]({it['url']})（{it['source']} | {news.format_news_time_bjt(it)}）" for it in candidates[:12]
             )
         if mark_complete:
             ok = self.sender(md, "AI 资讯日报")
@@ -89,8 +94,8 @@ class KunResearchScheduler:
         return md
 
     def run_paper_report(self, mark_complete: bool = False) -> str:
-        arxiv_list = papers.fetch_arxiv_papers(max_per_query=8)
-        hf_list = news.fetch_hf_daily_papers(limit=12)
+        arxiv_list = papers.fetch_arxiv_papers(max_per_query=10, max_age_days=config.PAPER_MAX_AGE_DAYS)
+        hf_list = [p for p in news.fetch_hf_daily_papers(limit=12) if papers.is_paper_within_days(p, config.PAPER_MAX_AGE_DAYS)]
         combined = []
         seen_fp = set()
         for p in arxiv_list + hf_list:
@@ -98,21 +103,23 @@ class KunResearchScheduler:
                 seen_fp.add(p["fp"])
                 combined.append(p)
         if not combined:
-            raise RuntimeError("未获取到 arXiv/HF 论文数据")
+            raise RuntimeError("未获取到近 2 年的 arXiv/HF 论文数据")
 
         alerted_titles = [p["title"] for p in combined if self.state.is_alerted(p["fp"])]
         non_alerted = [p for p in combined if not self.state.is_alerted(p["fp"])]
         for p in non_alerted:
             p["_lscore"], p["_lreasons"] = papers.local_paper_score(p)
-        non_alerted.sort(key=lambda x: (x["_lscore"], x.get("upvotes", 0)), reverse=True)
+            p["_in2y"] = 1 if papers.is_paper_within_days(p, config.PAPER_MAX_AGE_DAYS) else 0
+            p["_pubdate"] = papers.format_paper_date(p)
+        non_alerted.sort(key=lambda x: (x["_in2y"], x["_lscore"], x.get("published_at") or "", x.get("upvotes", 0)), reverse=True)
         selected = non_alerted[: config.PAPER_DAILY_TARGET]
         self.memory_cache["last_papers"] = selected
 
         try:
             md = self.llm.summarize_paper_report(selected, alerted_titles)
         except QuotaExceededError:
-            md = "## 科研论文日报（LLM 额度已满，原始列表）\n" + "\n".join(
-                f"{i+1}. [{p['title']}]({p['url']})（{p['source']}）" for i, p in enumerate(selected)
+            md = "## 科研论文日报（优先近 2 年新发表，LLM 额度已满）\n" + "\n".join(
+                f"{i+1}. [{p['title']}]({p['url']})（发表：`{p['_pubdate']}` | {p['source']}）" for i, p in enumerate(selected)
             )
         if mark_complete:
             ok = self.sender(md, "科研论文日报")

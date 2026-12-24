@@ -257,13 +257,14 @@ class LLMService:
         }
 
     def score_paper_item(self, paper: Dict[str, Any]) -> Dict[str, Any]:
+        pub_date = (paper.get("published_at") or "")[:10] or "日期未知"
         prompt = (
             f"用户课题：{config.RESEARCH_SUMMARY}。\n"
             f"关注基线：{_build_baselines_str()}。\n"
-            "评估该论文是否值得**立刻打断推送（>=9.0 才推）**（0-10 分）。\n"
+            "评估该论文是否值得**立刻打断推送（>=9.0 才推；超过 2 年的老论文不得超过 7 分）**（0-10 分）。\n"
             "严格返回 JSON：\n"
             '{"score": 0.0-10.0, "match_reason": "为何与课题高度契合(<=60字)", "core_contribution": "核心贡献(<=120字)"}\n\n'
-            f"来源: {paper.get('source')}\n标题: {paper.get('title')}\n摘要: {paper.get('summary', '')[:900]}"
+            f"来源: {paper.get('source')} | 发表时间: {pub_date}\n标题: {paper.get('title')}\n摘要: {paper.get('summary', '')[:900]}"
         )
         txt = self._chat_completion(
             [{"role": "system", "content": "你是具身智能与手部重建领域审稿人，只输出合法 JSON。"}, {"role": "user", "content": prompt}],
@@ -281,18 +282,18 @@ class LLMService:
     # --- Track B Report Synthesizers ---
     def summarize_ai_news_report(self, items: List[Dict[str, Any]], alerted_titles: List[str]) -> str:
         digest_lines = [
-            f"- {it['title']} ({it.get('source','')}) | {it.get('summary','')[:180]} | {it['url']}"
+            f"- [{it.get('published_bjt') or (it.get('published_at') or '')[:16]}] {it['title']} ({it.get('source','')}) | {it.get('summary','')[:180]} | {it['url']}"
             for it in items[:18]
         ]
         alerted_block = "\n".join(f"- {t}" for t in alerted_titles[:8]) if alerted_titles else "无"
         prompt = (
-            "请整理过去 24 小时的 **AI 资讯日报**（中文 Markdown，控制在 1800 字内），分板块：\n"
+            "请整理**严格过去 24 小时内**的 **AI 资讯日报**（中文 Markdown，控制在 1800 字内；**每条必须标注发布时间**，绝不编造或混入往期旧闻），分板块：\n"
             "1. **大模型与重磅产品动态**（OpenAI/Gemini/Claude/DeepSeek/Kimi/MiniMax 等）\n"
             f"2. **{config.NEWS_SECTION_2_TITLE}**\n"
             "3. **一句简评 / 值得关注的风向**\n"
             "所有条目必须保留原文链接；不要重复详写「此前已快报」的条目（仅文末一行带过即可）。\n\n"
             f"此前已即时快报（仅简要提示，不要重复展开）：\n{alerted_block}\n\n"
-            f"待整理候选：\n" + "\n".join(digest_lines)
+            f"待整理候选（均已通过 24h 时间戳校验）：\n" + "\n".join(digest_lines)
         )
         return self._chat_completion(
             [{"role": "system", "content": _build_chat_system_prompt()}, {"role": "user", "content": prompt}],
@@ -303,14 +304,15 @@ class LLMService:
 
     def summarize_paper_report(self, papers: List[Dict[str, Any]], alerted_titles: List[str]) -> str:
         lines = [
-            f"{i+1}. [{p.get('source','arXiv')}] {p['title']}\n   摘要: {p.get('summary','')[:500]}\n   链接: {p['url']}"
+            f"{i+1}. [{p.get('source','arXiv')} | 发表时间: {p.get('_pubdate') or (p.get('published_at') or '')[:10] or '日期未知'}] {p['title']}\n   摘要: {p.get('summary','')[:500]}\n   链接: {p['url']}"
             for i, p in enumerate(papers[: config.PAPER_DAILY_TARGET])
         ]
         alerted_block = "；".join(alerted_titles[:6]) if alerted_titles else "无"
         prompt = (
-            f"请生成今天的 **科研论文日报**（精选最多 {config.PAPER_DAILY_TARGET} 篇，中文 Markdown，编号 `1, 2, 3...` 方便我回复「深度精读第 X 篇」）。\n"
-            "每篇给出：\n"
+            f"请生成今天的 **科研论文日报**（精选最多 {config.PAPER_DAILY_TARGET} 篇，**优先近 2 年尤其是新发表论文**，中文 Markdown，编号 `1, 2, 3...` 方便我回复「深度精读第 X 篇」）。\n"
+            "每篇**必须**给出：\n"
             "- **标题（中英对照）+ 原文链接**\n"
+            "- **发表时间**：严格照抄候选里的 `YYYY-MM-DD` 日期\n"
             f"- **定位与相关度**（S/A 级，说明与 {_build_baselines_str()} 及课题方向的关系）\n"
             "- **核心做法（2 句）**\n"
             "- **亮点 / 值得看的原因（1 句）**\n"
@@ -392,16 +394,17 @@ class LLMService:
             ]
         elif kind == "arxiv":
             lines = [
-                f"{i+1}. {r['title']} ({r.get('published_at','')[:10]})\n   摘要:{r['summary'][:360]}\n   {r['url']}"
+                f"{i+1}. [发表时间: {(r.get('published_at') or '')[:10] or '日期未知'}] {r['title']}\n   摘要:{r['summary'][:360]}\n   {r['url']}"
                 for i, r in enumerate(results)
             ]
         else:
             lines = [
-                f"{i+1}. {r['title']} ({r.get('source','')})\n   {r['summary'][:200]}\n   {r['url']}"
+                f"{i+1}. [{(r.get('published_bjt') or (r.get('published_at') or '')[:16])}] {r['title']} ({r.get('source','')})\n   {r['summary'][:200]}\n   {r['url']}"
                 for i, r in enumerate(results)
             ]
+        extra_note = "每篇论文**必须写明发表时间（`YYYY-MM-DD`）**，并优先突出近 2 年新发表的工作。" if kind == "arxiv" else "每条附上发布时间。"
         prompt = (
-            f"用户需求：{user_query}\n请将下面实时检索到的 {kind} 结果整理为清晰的中文编号清单（保留编号 `1, 2, 3...` 方便继续追问，并附链接与一句话价值点评）：\n\n"
+            f"用户需求：{user_query}\n请将下面实时检索到的 {kind} 结果整理为清晰的中文编号清单（保留编号 `1, 2, 3...` 方便继续追问，{extra_note} 并附链接与一句话价值点评）：\n\n"
             + "\n\n".join(lines)
         )
         return self._chat_completion(

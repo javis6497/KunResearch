@@ -66,12 +66,17 @@ def main() -> int:
     sender = DingTalkSender()
     memory_cache: Dict[str, Any] = {}
 
-    alerts = AlertEngine(state=state, llm=llm, sender=lambda md: sender.send_markdown(md, "KunResearch 速报"), memory_cache=memory_cache)
+    alerts = AlertEngine(
+        state=state,
+        llm=llm,
+        sender=lambda md: sender.send_push(md, "KunResearch 速报", state=state),
+        memory_cache=memory_cache,
+    )
     scheduler = KunResearchScheduler(
         state=state,
         llm=llm,
         alerts=alerts,
-        sender=lambda md, title: sender.send_markdown(md, title),
+        sender=lambda md, title: sender.send_push(md, title, state=state),
         memory_cache=memory_cache,
     )
     router = ConversationRouter(

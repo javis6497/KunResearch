@@ -111,8 +111,8 @@ class TestKunResearchSmoke(unittest.TestCase):
         # Batch of 2 P1 hits merges into 1 message
         self.llm.score_news_item.return_value = {"score": 9.1, "why_now": "重大发布", "bullets": ["亮点A", "亮点B"]}
         candidates = [
-            {"fp": make_fingerprint("n1"), "title": "OpenAI launches GPT-Next open-source weights", "summary": "SOTA release", "source": "OpenAI", "url": "https://example.com/n1"},
-            {"fp": make_fingerprint("n2"), "title": "DeepSeek announces new API pricing breakthrough", "summary": "release weights", "source": "TechCrunch", "url": "https://example.com/n2"},
+            {"fp": make_fingerprint("n1"), "title": "OpenAI launches GPT-Next open-source weights", "summary": "SOTA release", "source": "OpenAI", "url": "https://example.com/n1", "published_at": now.isoformat()},
+            {"fp": make_fingerprint("n2"), "title": "DeepSeek announces new API pricing breakthrough", "summary": "release weights", "source": "TechCrunch", "url": "https://example.com/n2", "published_at": now.isoformat()},
         ]
         r1 = self.engine.check_ai_news_alerts(candidates=candidates)
         self.assertTrue(r1["sent"])
@@ -298,6 +298,85 @@ class TestKunResearchSmoke(unittest.TestCase):
         router.clear_history("group:c1:g1")
         self.assertEqual(len(router._get_history("dm")), 2)
         self.assertEqual(len(router._get_history("group:c1:g1")), 0)
+
+    def test_news_strict_24h_filter(self) -> None:
+        from datetime import timezone
+        now = datetime(2026, 12, 23, 14, 0, tzinfo=timezone.utc)
+        fresh = {"title": "fresh", "published_at": (now - timedelta(hours=6)).isoformat()}
+        borderline = {"title": "25h old", "published_at": (now - timedelta(hours=25)).isoformat()}
+        week_old = {"title": "7d old", "published_at": (now - timedelta(days=7)).isoformat()}
+        undated = {"title": "no date", "published_at": ""}
+        self.assertTrue(news.is_within_hours(fresh, max_hours=24, now=now))
+        self.assertFalse(news.is_within_hours(borderline, max_hours=24, now=now))
+        self.assertFalse(news.is_within_hours(week_old, max_hours=24, now=now))
+        self.assertFalse(news.is_within_hours(undated, max_hours=24, now=now))
+
+        # Stale news item MUST NOT trigger P1 alert
+        real_now = datetime.now(timezone.utc)
+        stale_cand = [
+            {"fp": make_fingerprint("old_n1"), "title": "OpenAI launches old model", "summary": "release SOTA", "source": "OpenAI", "url": "https://example.com/old", "published_at": (real_now - timedelta(hours=30)).isoformat()}
+        ]
+        res = self.engine.check_ai_news_alerts(candidates=stale_cand)
+        self.assertFalse(res["sent"])
+        self.assertEqual(res["reason"], "no_new")
+
+    def test_paper_recency_and_date_format(self) -> None:
+        from datetime import timezone
+        now = datetime(2026, 12, 23, 14, 0, tzinfo=timezone.utc)
+        new_p = {"title": "Reasoning LLM agent", "summary": "multimodal tool use", "published_at": (now - timedelta(days=3)).isoformat()}
+        old_p = {"title": "Reasoning LLM agent", "summary": "multimodal tool use", "published_at": (now - timedelta(days=900)).isoformat()}
+        self.assertEqual(papers.format_paper_date(new_p), "2026-12-20")
+        self.assertTrue(papers.is_paper_within_days(new_p, max_days=730, now=now))
+        self.assertFalse(papers.is_paper_within_days(old_p, max_days=730, now=now))
+        sc_new, _ = papers.local_paper_score(new_p, now=now)
+        sc_old, _ = papers.local_paper_score(old_p, now=now)
+        self.assertGreater(sc_new, sc_old)
+
+    def test_group_push_binding_and_routing(self) -> None:
+        from unittest.mock import patch
+        from dingtalk_bot import ConversationRouter, DingTalkSender
+
+        router = ConversationRouter(
+            state=self.state,
+            llm=MagicMock(),
+            sender=MagicMock(),
+            memory_cache={},
+            report_runners={"ai": lambda m: "ai", "papers": lambda m: "p", "github": lambda m: "g"},
+            poll_timestamps_fn=lambda: {},
+        )
+        # Guest cannot bind
+        r_guest = router.handle_message("绑定本群推送", is_admin=False, group_ctx={"group_id": "cid123", "group_title": "TestGroup"})
+        self.assertIn("管理员", r_guest)
+        self.assertEqual(self.state.get_push_target()["group_id"], "")
+
+        # Admin binds group
+        r_admin = router.handle_message("绑定本群推送", is_admin=True, group_ctx={"group_id": "cid123", "group_title": "TestGroup"})
+        self.assertIn("仅本群", r_admin)
+        self.assertEqual(self.state.get_push_target()["group_id"], "cid123")
+
+        # Verify persistence across reload
+        reloaded = StateStore(self.state_path)
+        self.assertEqual(reloaded.get_push_target()["group_id"], "cid123")
+
+        # send_push routes to group only when also_dm=False
+        s = DingTalkSender()
+        with patch.object(s, "send_group_markdown", return_value=True) as mock_g, \
+             patch.object(s, "send_markdown", return_value=True) as mock_dm:
+            self.assertTrue(s.send_push("hello", "T", state=reloaded))
+            mock_g.assert_called_once_with("cid123", "hello", title="T")
+            mock_dm.assert_not_called()
+
+        # Bind group + DM
+        router.handle_message("同时推送本群和私聊", is_admin=True, group_ctx={"group_id": "cid123", "group_title": "TestGroup"})
+        with patch.object(s, "send_group_markdown", return_value=True) as mock_g, \
+             patch.object(s, "send_markdown", return_value=True) as mock_dm:
+            self.assertTrue(s.send_push("hello", "T", state=self.state))
+            mock_g.assert_called_once()
+            mock_dm.assert_called_once()
+
+        # Unbind restores DM only
+        router.handle_message("解绑群推送", is_admin=True)
+        self.assertEqual(self.state.get_push_target()["group_id"], "")
 
 
 if __name__ == "__main__":

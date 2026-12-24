@@ -191,6 +191,8 @@ class AlertEngine:
                 prefix,
                 f"- **评分**：`{a['score']:.1f}/10` | **为何立刻看**：{a['reason']}",
             ]
+            if a.get("pub_date"):
+                lines.append(f"- **发布/发表时间**：`{a['pub_date']}`")
             if a.get("summary"):
                 lines.append(f"- **要点**：{a['summary']}")
             if a.get("hint"):
@@ -204,6 +206,8 @@ class AlertEngine:
         if self.state.get_toggle("alerts_paused", False):
             return {"sent": False, "reason": "paused", "count": 0}
         raw = candidates if candidates is not None else news.fetch_ai_news_candidates()
+        # Hard 24-hour filter for AI news alerts
+        raw = [it for it in raw if news.is_within_hours(it, config.NEWS_MAX_AGE_HOURS)]
         fresh = [it for it in raw if not self.state.is_seen(it["fp"])]
         if not fresh:
             return {"sent": False, "reason": "no_new", "count": 0}
@@ -233,6 +237,7 @@ class AlertEngine:
                     "score": sc,
                     "reason": res.get("why_now") or "高价值 AI 动态",
                     "summary": summary,
+                    "pub_date": news.format_news_time_bjt(it) + " (UTC+8)",
                     "url": it["url"],
                 })
             else:
@@ -280,6 +285,8 @@ class AlertEngine:
             raw = papers.fetch_arxiv_papers(max_per_query=6) if source_tag == "arxiv" else news.fetch_hf_daily_papers(limit=15)
         else:
             raw = candidates
+        # Immediate P1 paper alerts strictly target recent papers (<= 365 days)
+        raw = [p for p in raw if papers.is_paper_within_days(p, max_days=365)]
         fresh = [p for p in raw if not self.state.is_seen(p["fp"])]
         if not fresh:
             return {"sent": False, "reason": "no_new", "count": 0}
@@ -319,6 +326,7 @@ class AlertEngine:
                     "score": sc,
                     "reason": res.get("match_reason") or "高度契合当前课题",
                     "summary": res.get("core_contribution") or p.get("summary", "")[:160],
+                    "pub_date": papers.format_paper_date(p),
                     "hint": "可回复「深度精读」或直接发链接触发 PRO_MODEL 全文拆解（纯内存，不落盘）。",
                     "url": p["url"],
                     "arxiv_id": p.get("arxiv_id", ""),

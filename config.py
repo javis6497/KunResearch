@@ -103,6 +103,9 @@ GITHUB_REPORT_RETRY_TIME = "11:30"
 GITHUB_REPORT_INTERVAL_DAYS = 3
 SCHEDULER_TICK_SECONDS = 30
 MAX_DAILY_TASK_RETRIES = 2
+# --- Freshness Constraints ---
+NEWS_MAX_AGE_HOURS = 24      # Strictly drop AI news older than 24 hours
+PAPER_MAX_AGE_DAYS = 730     # Prioritize papers published within the last 2 years (730 days)
 PAPER_DAILY_TARGET = 5
 
 # --- In-memory Full-Text Analysis Caps (ZERO disk persistence) ---

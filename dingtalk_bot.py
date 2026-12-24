@@ -135,6 +135,64 @@ class DingTalkSender:
                 return False
         return True
 
+    def send_group_markdown(self, open_conversation_id: str, markdown_text: str, title: str = "KunResearch") -> bool:
+        """Send proactive Markdown to a bound internal group via /v1.0/robot/groupMessages/send (direct)."""
+        robot_code = get_secret("DINGTALK_ROBOT_CODE")
+        conv_id = (open_conversation_id or "").strip()
+        if not robot_code or not conv_id:
+            EVENTS.error("dingtalk", "Missing ROBOT_CODE or openConversationId for group send")
+            return False
+
+        chunks = split_markdown(markdown_text, max_chars=config.DINGTALK_MAX_CHARS)
+        if not chunks:
+            return False
+        total = len(chunks)
+        for idx, chunk in enumerate(chunks, 1):
+            chunk_title = title if total == 1 else f"{title} ({idx}/{total})"
+            try:
+                tok = self._get_token()
+                payload = {
+                    "robotCode": robot_code,
+                    "openConversationId": conv_id,
+                    "msgKey": "sampleMarkdown",
+                    "msgParam": json.dumps({"title": chunk_title, "text": chunk}, ensure_ascii=False),
+                }
+                r = direct_session.post(
+                    f"{config.DINGTALK_API_BASE}/v1.0/robot/groupMessages/send",
+                    headers={"x-acs-dingtalk-access-token": tok, "Content-Type": "application/json"},
+                    json=payload,
+                    timeout=15,
+                )
+                if r.status_code != 200:
+                    EVENTS.error("dingtalk", f"groupSend HTTP {r.status_code}: {r.text[:140]}")
+                    return False
+                body = r.json()
+                if body.get("code") or body.get("errcode"):
+                    EVENTS.error("dingtalk", f"groupSend err JSON: {body}")
+                    return False
+            except Exception as e:
+                EVENTS.error("dingtalk", f"groupSend exception: {type(e).__name__}: {e}")
+                return False
+        return True
+
+    def send_push(self, markdown_text: str, title: str = "KunResearch", state: Optional[StateStore] = None) -> bool:
+        """Route proactive reports/alerts to bound group, DM, or both (with safe fallback to DM)."""
+        target = state.get_push_target() if state else {"group_id": "", "also_dm": False}
+        gid = target.get("group_id") or ""
+        also_dm = bool(target.get("also_dm", False))
+
+        if not gid:
+            return self.send_markdown(markdown_text, title=title)
+
+        ok_group = self.send_group_markdown(gid, markdown_text, title=title)
+        if also_dm:
+            ok_dm = self.send_markdown(markdown_text, title=title)
+            return ok_group or ok_dm
+        if not ok_group:
+            EVENTS.warn("dingtalk", "Bound group push failed; falling back to DM")
+            return self.send_markdown(markdown_text, title=title)
+        return True
+
 
 def _cn_index_to_int(text: str) -> Optional[int]:
     m = re.search(r"第\s*(\d+|[一二三四五六七八九十])\s*[篇条个]", text)
@@ -198,6 +256,12 @@ class ConversationRouter:
         c = st["counters"]
         sched = st["schedule"]
         polls = self.poll_timestamps_fn()
+        pt = self.state.get_push_target()
+        if pt["group_id"]:
+            gname = pt["group_title"] or pt["group_id"][:12]
+            push_label = f"群聊`{gname}`" + (" + 私聊" if pt["also_dm"] else "")
+        else:
+            push_label = "仅私聊"
         recent_ev = EVENTS.recent(8)
         ev_block = "\n".join(f"  - `{e}`" for e in recent_ev) if recent_ev else "  - 暂无异常/事件"
         return "\n".join([
@@ -205,6 +269,7 @@ class ConversationRouter:
             f"- **时间**：{datetime.now(config.TZ_CN).strftime('%Y-%m-%d %H:%M:%S')} (UTC+8)",
             f"- **凭证存储**：{get_active_store_label()}",
             f"- **网络探测**：代理 `{net.get('proxy_port')}` | OpenAI `{net.get('proxy_openai', '跳过')}` | 钉钉 `{net.get('dingtalk_direct')}`",
+            f"- **主动推送目标**：{push_label}",
             f"- **配置档案**：`{config.ACTIVE_PROFILE_NAME}` | **模型（三层路由）**：FAST `{config.FAST_MODEL}` | STD `{config.STANDARD_MODEL}` | PRO `{config.PRO_MODEL}`",
             f"- **今日额度**：日报FAST `{c['report_fast']}/{config.REPORT_FAST_LIMIT}` | 速报FAST `{c['alert_fast']}/{config.ALERT_FAST_LIMIT}` | 对话FAST `{c['chat_fast']}/{config.CHAT_FAST_LIMIT}` | 群访客 `{c.get('guest_chat', 0)}/{config.GROUP_GUEST_DAILY_LIMIT}` | Reset `{c['reset_llm']}/{config.RESET_LLM_DAILY_LIMIT}` | PRO `{c['pro']}/{config.DAILY_PRO_LIMIT}`",
             f"- **P1 即时速报**：今日 `{c['p1_alerts']}/{config.MAX_DAILY_P1_ALERTS}` 条 | **群聊访客**：`{'开放' if config.GROUP_CHAT_ALLOW_GUESTS else '仅本人'}`（访客PRO=`{config.GROUP_GUEST_ALLOW_PRO}`）",
@@ -216,7 +281,13 @@ class ConversationRouter:
             ev_block,
         ])
 
-    def _rule_match(self, text: str, is_admin: bool = True, session_key: str = "dm") -> Optional[str]:
+    def _rule_match(
+        self,
+        text: str,
+        is_admin: bool = True,
+        session_key: str = "dm",
+        group_ctx: Optional[Dict[str, str]] = None,
+    ) -> Optional[str]:
         t = text.strip()
         low = t.lower()
         bucket = "chat" if is_admin else "guest_chat"
@@ -224,6 +295,22 @@ class ConversationRouter:
 
         if t in ("清空对话", "重置对话", "/clear"):
             return self.clear_history(session_key)
+
+        # Group proactive push binding (admin only)
+        if any(k in t for k in ("绑定本群推送", "推送到本群", "定时发本群", "发到本群", "同时推送本群和私聊", "双端推送", "解绑群推送", "恢复私聊推送", "只推私聊")):
+            if not is_admin:
+                return "该指令仅限机器人管理员使用。"
+            if any(k in t for k in ("解绑群推送", "恢复私聊推送", "只推私聊")):
+                self.state.set_push_target("", "", also_dm=False)
+                return "已解绑群推送，所有定时汇报与 P0/P1 速报恢复为**仅私聊推送**。"
+            if not group_ctx or not group_ctx.get("group_id"):
+                return "请在你想接收推送的**群聊里** `@KunResearch 绑定本群推送`。"
+            gid = group_ctx["group_id"]
+            gtitle = group_ctx.get("group_title") or "当前群聊"
+            also_dm = any(k in t for k in ("同时推送", "双端推送"))
+            self.state.set_push_target(gid, gtitle, also_dm=also_dm)
+            mode_txt = "**本群 + 你的私聊（双端）**" if also_dm else "**仅本群**"
+            return f"已绑定推送目标：{mode_txt}（群：`{gtitle}`，重启后保持）。\n后续定时日报与 P0/P1 速报都会自动发送到这里。"
 
         # Persisted control toggles (admin only)
         admin_only_reply = "该指令仅限机器人管理员使用；你可以直接提问、搜 GitHub/arXiv 或贴链接让我分析。"
@@ -413,14 +500,20 @@ class ConversationRouter:
         footer = f"\n\n---\n*model: `{model_used}`*" if auto_pro else ""
         return reply + footer
 
-    def handle_message(self, user_text: str, is_admin: bool = True, session_key: str = "dm") -> str:
+    def handle_message(
+        self,
+        user_text: str,
+        is_admin: bool = True,
+        session_key: str = "dm",
+        group_ctx: Optional[Dict[str, str]] = None,
+    ) -> str:
         text = (user_text or "").strip()
         if not text:
             return "暂仅支持文字消息，请直接输入问题或发送论文/GitHub 链接。"
         bucket = "chat" if is_admin else "guest_chat"
         allow_pro = True if is_admin else config.GROUP_GUEST_ALLOW_PRO
         try:
-            rule_reply = self._rule_match(text, is_admin=is_admin, session_key=session_key)
+            rule_reply = self._rule_match(text, is_admin=is_admin, session_key=session_key, group_ctx=group_ctx)
             if rule_reply is not None:
                 return rule_reply
 
@@ -559,9 +652,15 @@ class KunResearchChatbotHandler(ChatbotHandler):
                 return AckMessage.STATUS_OK, "non_text"
 
             session_key = f"group:{conv_id or 'default'}:{sender_id or 'guest'}" if is_group else "dm"
+            group_ctx = None
+            if is_group and conv_id:
+                group_ctx = {
+                    "group_id": conv_id,
+                    "group_title": str(getattr(incoming, "conversation_title", None) or callback.data.get("conversationTitle") or ""),
+                }
             # Offload ALL network/scraping/LLM calls from asyncio event loop
             reply = await asyncio.to_thread(
-                self.router.handle_message, str(raw_text).strip(), is_admin, session_key
+                self.router.handle_message, str(raw_text).strip(), is_admin, session_key, group_ctx
             )
 
             if is_group:

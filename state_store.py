@@ -55,6 +55,11 @@ def _default_state() -> Dict[str, Any]:
         "baselines": {
             "resets_initialized": False,
         },
+        "push_target": {
+            "group_id": "",
+            "group_title": "",
+            "also_dm": False,
+        },
     }
 
 
@@ -228,6 +233,25 @@ class StateStore:
     def set_baseline_initialized(self, name: str, value: bool = True) -> None:
         with self._lock:
             self._data["baselines"][name] = bool(value)
+            self._save_unlocked()
+
+    # --- Proactive Push Target (DM vs bound group chat) ---
+    def get_push_target(self) -> Dict[str, Any]:
+        with self._lock:
+            pt = self._data.get("push_target") or {}
+            return {
+                "group_id": str(pt.get("group_id") or ""),
+                "group_title": str(pt.get("group_title") or ""),
+                "also_dm": bool(pt.get("also_dm", False)),
+            }
+
+    def set_push_target(self, group_id: str, group_title: str = "", also_dm: bool = False) -> None:
+        with self._lock:
+            self._data["push_target"] = {
+                "group_id": str(group_id or "").strip(),
+                "group_title": str(group_title or "").strip()[:60],
+                "also_dm": bool(also_dm),
+            }
             self._save_unlocked()
 
     # --- Persisted Toggles ---

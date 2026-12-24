@@ -124,7 +124,7 @@
     "news_rss": [
       "OpenAI OR Gemini OR Anthropic OR Claude when:1d",
       "DeepSeek OR Kimi OR MiniMax OR Qwen when:1d",
-      "(\"AI agent\" OR \"open weights\" OR \"multimodal\") when:2d"
+      "(\"AI agent\" OR \"open weights\" OR \"multimodal\") when:1d"
     ],
     "arxiv": [
       "(all:\"LLM agent\" OR all:\"tool use\" OR all:\"reasoning\")",
