@@ -456,6 +456,56 @@ class TestKunResearchSmoke(unittest.TestCase):
         self.assertEqual(web_reader.extract_general_url("总结 https://openai.com/index/hello/"), "https://openai.com/index/hello/")
         self.assertEqual(_cn_indices_to_ints("对比第 1 篇和第 3 篇"), [1, 3])
 
+    def test_p0_reset_send_failure_retries_on_next_poll(self) -> None:
+        self.state.set_baseline_initialized("resets_initialized", True)
+        fail_flag = {"should_fail": True}
+        delivered: list[str] = []
+
+        def flaky_sender(msg: str) -> bool:
+            if fail_flag["should_fail"]:
+                return False
+            delivered.append(msg)
+            return True
+
+        eng = AlertEngine(state=self.state, llm=self.llm, sender=flaky_sender)
+        self.llm.judge_reset_event.return_value = {
+            "is_upcoming_reset": True,
+            "product": "Codex",
+            "source_type": "官方计划/预告",
+            "eta": "2026-12-26 05:00 (UTC+8)",
+            "summary": "Tibo 预告 1pm PST 前重置",
+            "confidence": 0.99,
+        }
+        fp = make_fingerprint("reset:codex:sched:999")
+        payload = {
+            "backend": "mcp",
+            "items": [{
+                "id": "sched:999",
+                "fp": fp,
+                "product": "Codex",
+                "title": "[Codex 计划重置预告/Scheduled] @thsottiaux: Reset lands before 1pm PST",
+                "summary": "Reset lands before 1pm PST today.",
+                "url": "https://x.com/thsottiaux/status/999",
+                "eta": "2026-12-26 05:00 (UTC+8)",
+                "source_name": "codex-resets.com/mcp (@thsottiaux scheduled_reset)",
+                "source_tier": "tracked_official",
+                "raw_type": "scheduled",
+                "is_upcoming_hint": True,
+            }],
+        }
+        # First attempt fails delivery -> MUST NOT mark seen!
+        r1 = eng.check_resets(payload=payload)
+        self.assertEqual(r1, [])
+        self.assertFalse(self.state.is_seen(fp))
+
+        # Next poll succeeds -> delivers and marks alerted!
+        fail_flag["should_fail"] = False
+        r2 = eng.check_resets(payload=payload)
+        self.assertEqual(len(r2), 1)
+        self.assertEqual(len(delivered), 1)
+        self.assertIn("2026-12-26 05:00", delivered[0])
+        self.assertTrue(self.state.is_alerted(fp))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

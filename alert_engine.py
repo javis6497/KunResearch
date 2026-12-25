@@ -100,24 +100,33 @@ class AlertEngine:
                 }
 
             is_upcoming = bool(verdict.get("is_upcoming_reset", verdict.get("is_real_reset", False)))
-            self.state.mark_seen(fp, "reset", it.get("title", ""), alerted=is_upcoming)
-            if is_upcoming:
-                if self.state.get_toggle("quiet_hours_enabled", False) and is_in_quiet_hours() and not config.QUIET_HOURS_ALLOW_P0:
-                    EVENTS.info("resets", f"免打扰跳过 P0 预告: {verdict['product']}")
-                    continue
-                now_str = datetime.now(config.TZ_CN).strftime("%Y-%m-%d %H:%M:%S")
-                eta_line = f"- **预计时间**：{verdict['eta']}\n" if verdict.get("eta") else ""
-                msg = (
-                    f"## ⏳ 【P0 额度重置预告】{verdict['product']}\n"
-                    f"- **摘要**：{verdict['summary']}\n"
-                    f"{eta_line}"
-                    f"- **信源性质**：{verdict['source_type']}（`{it.get('source_name')}`）\n"
-                    f"- **发现时间**：{now_str} (UTC+8)\n"
-                    f"- **原文链接**：[{it.get('url')}]({it.get('url')})"
-                )
-                ok = self.sender(msg)
-                EVENTS.info("resets", f"P0 preview sent={ok} product={verdict['product']}")
-                triggered.append({"item": it, "verdict": verdict, "sent": ok})
+            if not is_upcoming:
+                self.state.mark_seen(fp, "reset", it.get("title", ""), alerted=False)
+                continue
+
+            if self.state.get_toggle("quiet_hours_enabled", False) and is_in_quiet_hours() and not config.QUIET_HOURS_ALLOW_P0:
+                EVENTS.info("resets", f"免打扰暂缓 P0 预告: {verdict['product']}")
+                continue
+
+            now_str = datetime.now(config.TZ_CN).strftime("%Y-%m-%d %H:%M:%S")
+            eta_val = verdict.get("eta") or it.get("eta") or ""
+            eta_line = f"- **预计时间**：{eta_val}\n" if eta_val else ""
+            msg = (
+                f"## ⏳ 【P0 额度重置预告】{verdict['product']}\n"
+                f"- **摘要**：{verdict['summary']}\n"
+                f"{eta_line}"
+                f"- **信源性质**：{verdict['source_type']}（`{it.get('source_name')}`）\n"
+                f"- **发现时间**：{now_str} (UTC+8)\n"
+                f"- **原文链接**：[{it.get('url')}]({it.get('url')})"
+            )
+            ok = self.sender(msg)
+            EVENTS.info("resets", f"P0 preview sent={ok} product={verdict['product']}")
+            if ok:
+                # CRITICAL: only mark seen/alerted AFTER delivery succeeds so failed pushes auto-retry!
+                self.state.mark_seen(fp, "reset", it.get("title", ""), alerted=True)
+                triggered.append({"item": it, "verdict": verdict, "sent": True})
+            else:
+                EVENTS.error("resets", f"P0 preview delivery failed for {fp}; will retry next poll")
         return triggered
 
     # --- P1 Dispatch with batching, cooldown, daily cap, quiet hours ---

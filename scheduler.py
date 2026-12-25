@@ -11,7 +11,7 @@ import config
 from alert_engine import AlertEngine
 from llm_service import LLMService, QuotaExceededError
 from proxy_net import EVENTS
-from sources import github_hot, news, papers
+from sources import github_hot, news, papers, resets
 from state_store import StateStore, today_bjt_str
 
 
@@ -51,6 +51,7 @@ class KunResearchScheduler:
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._last_poll: Dict[str, float] = {
+            "codex_mcp": 0.0,
             "resets": 0.0,
             "news": 0.0,
             "hf_papers": 0.0,
@@ -275,6 +276,13 @@ class KunResearchScheduler:
                 )
 
             # Track A async polling loops (run sequentially inside worker tick to stay ultra lightweight)
+            if now_ts - self._last_poll["codex_mcp"] >= config.CODEX_MCP_POLL_INTERVAL:
+                self._stamp_poll("codex_mcp")
+                try:
+                    self.alerts.check_resets(payload=resets.fetch_codex_only_candidates())
+                except Exception as e:
+                    EVENTS.error("poll", f"codex_mcp err: {type(e).__name__}")
+
             if now_ts - self._last_poll["resets"] >= config.RESET_POLL_INTERVAL:
                 self._stamp_poll("resets")
                 try:

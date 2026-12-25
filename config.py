@@ -69,7 +69,8 @@ RESET_LLM_DAILY_LIMIT = 15   # Dedicated cap for reset preview verification
 DAILY_PRO_LIMIT = 8          # Deep paper analysis / comparison / explicit pro
 
 # --- Track A Polling Intervals (seconds) ---
-RESET_POLL_INTERVAL = 12 * 60          # 12 min (within 15 min)
+CODEX_MCP_POLL_INTERVAL = 3 * 60       # 3 min lightweight poll on codex-resets.com/mcp (@thsottiaux)
+RESET_POLL_INTERVAL = 12 * 60          # 12 min full reset poll (RSS + HN)
 NEWS_POLL_INTERVAL = 25 * 60           # 25 min
 GITHUB_POLL_INTERVAL = 150 * 60        # 2.5 hr
 HF_PAPERS_POLL_INTERVAL = 90 * 60      # 1.5 hr

@@ -143,6 +143,7 @@
   "queries": {
     "reset_rss": [
       "\"codex\" (reset OR quota OR limit) when:1d",
+      "(\"thsottiaux\" OR \"Tibo\") (codex OR reset) when:2d",
       "(\"Gemini CLI\" OR \"Gemini\") (quota OR reset OR limit) when:1d",
       "(\"Claude\" OR \"Claude Code\") (\"usage limit\" OR reset OR quota) when:1d",
       "\"codex-resets\" when:2d"
